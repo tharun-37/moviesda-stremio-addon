@@ -538,7 +538,9 @@ async function getFolderLinks(pageUrl) {
         const $ = cheerio.load(html);
 
         const links = [];
-        $('.f a, a[href*="-movie/"], a[href*="-web-series/"]').each((i, el) => {
+        // moviesda: .f a, a[href*="-movie/"], a[href*="-web-series/"]
+        // isaidub: a[href*="/movie/"] (for original, quality folders)
+        $('.f a, a[href*="-movie/"], a[href*="-web-series/"], a[href*="/movie/"][href*="-original"], a[href*="/movie/"][href*="-1080p"], a[href*="/movie/"][href*="-720p"], a[href*="/movie/"][href*="-360p"]').each((i, el) => {
             const $el = $(el);
             const href = $el.attr('href');
             const text = $el.text().trim();
@@ -560,7 +562,7 @@ async function getDownloadLinks(pageUrl) {
             const $el = $(el);
             const href = $el.attr('href');
             const text = $el.text().trim();
-            if (href && (href.includes('/download/') || href.includes('moviespage'))) {
+            if (href && (href.includes('/download/') || href.includes('moviespage') || href.includes('dubpage'))) {
                 links.push({ text: text || 'Download', url: resolveUrl(href, pageUrl) });
             }
         });
@@ -568,19 +570,36 @@ async function getDownloadLinks(pageUrl) {
     });
 }
 
-// Fast path: from a moviesda37.com download page, extract the moviespage.xyz ID
-// and go directly to play.onestream.today/stream/page/{ID} which has <video><source src=...>
+// Fast path: from a download page, extract the ID and go directly to onestream
+// - moviesda: moviespage.xyz -> play.onestream.today/stream/page/{ID}
+// - isaidub: dubpage.xyz -> dub.onestream.today/stream/video/{ID}
 async function resolveOnestreamSource(downloadPageUrl) {
     try {
         const html = await fetchHTML(downloadPageUrl, 8000);
         const $ = cheerio.load(html);
-        // Find the download.moviespage.xyz link
-        const moviespageLink = $('a[href*="download.moviespage.xyz/download/file/"]').first().attr('href');
-        if (!moviespageLink) return null;
-        const idMatch = moviespageLink.match(/\/download\/file\/(\d+)/i);
-        if (!idMatch) return null;
-        const id = idMatch[1];
-        const onestreamUrl = `https://play.onestream.today/stream/page/${id}`;
+        
+        // Check for isaidub (dubpage.xyz) or moviesda (moviespage.xyz)
+        const isIsaidub = downloadPageUrl.includes('isaidub') || html.includes('dubpage.xyz');
+        
+        let onestreamUrl;
+        if (isIsaidub) {
+            // isaidub: look for dubpage.xyz link
+            const dubpageLink = $('a[href*="dubpage.xyz/download/view/"]').first().attr('href');
+            if (!dubpageLink) return null;
+            const idMatch = dubpageLink.match(/\/download\/view\/(\d+)/i);
+            if (!idMatch) return null;
+            const id = idMatch[1];
+            onestreamUrl = `https://dub.onestream.today/stream/video/${id}`;
+        } else {
+            // moviesda: look for moviespage.xyz link
+            const moviespageLink = $('a[href*="download.moviespage.xyz/download/file/"]').first().attr('href');
+            if (!moviespageLink) return null;
+            const idMatch = moviespageLink.match(/\/download\/file\/(\d+)/i);
+            if (!idMatch) return null;
+            const id = idMatch[1];
+            onestreamUrl = `https://play.onestream.today/stream/page/${id}`;
+        }
+        
         const onestreamHtml = await fetchHTML(onestreamUrl, 8000);
         const $onestream = cheerio.load(onestreamHtml);
         const source = $onestream('video source[src]').first().attr('src');
