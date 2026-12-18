@@ -775,7 +775,9 @@ const builder = new addonBuilder({
         { type: 'movie', id: 'moviesda-search', name: 'Moviesda Search', extra: [{ name: 'search', isRequired: true }] },
         { type: 'series', id: 'moviesda-series-search', name: 'Moviesda Series Search', extra: [{ name: 'search', isRequired: true }] },
         { type: 'movie', id: 'dubbed-latest', name: 'IsaiDub Movies', extra: [] },
-        { type: 'series', id: 'dubbed-latest-series', name: 'IsaiDub Series', extra: [] }
+        { type: 'series', id: 'dubbed-latest-series', name: 'IsaiDub Series', extra: [] },
+        { type: 'movie', id: 'dubbed-search', name: 'IsaiDub Search', extra: [{ name: 'search', isRequired: true }] },
+        { type: 'series', id: 'dubbed-series-search', name: 'IsaiDub Series Search', extra: [{ name: 'search', isRequired: true }] }
     ],
     resources: [
         { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:'] },
@@ -801,13 +803,22 @@ builder.defineCatalogHandler(async (args) => {
 
         let results;
         if (query && query.length >= 2) {
-            // Search in both moviesda and dubbed indexes
-            const moviesdaResults = await searchIndex(query, domain, config.latestUrl);
-            const dubbedResults = dubbedMovies.filter(m => {
+            // Check which search catalog is being used
+            if (id === 'dubbed-search' || id === 'dubbed-series-search') {
+                // Only search dubbed content
                 const q = query.toLowerCase();
-                return m.name.toLowerCase().includes(q) || m.slug.includes(q.replace(/\s+/g, '-'));
-            });
-            results = [...moviesdaResults, ...dubbedResults];
+                results = dubbedMovies.filter(m => {
+                    return m.name.toLowerCase().includes(q) || m.slug.includes(q.replace(/\s+/g, '-'));
+                });
+            } else {
+                // Search in both moviesda and dubbed indexes (default behavior)
+                const moviesdaResults = await searchIndex(query, domain, config.latestUrl);
+                const dubbedResults = dubbedMovies.filter(m => {
+                    const q = query.toLowerCase();
+                    return m.name.toLowerCase().includes(q) || m.slug.includes(q.replace(/\s+/g, '-'));
+                });
+                results = [...moviesdaResults, ...dubbedResults];
+            }
         } else if (id === 'moviesda-latest') {
             // Latest movies from yearly archive page (same order as site)
             results = [...latestMovies].filter(m => m.type === 'movie');
