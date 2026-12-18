@@ -9,6 +9,7 @@ const { getGlobalDomain, getGlobalConfig, CONFIG_URL } = require('./globalConfig
 
 // ============ CONFIGURATION ============
 const DEFAULT_DOMAIN = 'moviesda37.com';
+const DUBBED_DOMAIN = 'isaidub.green';
 const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
 
 // In-memory cache
@@ -260,6 +261,73 @@ async function buildIndexFromYearlyArchive(movies, pageUrl, domain, maxPages = 5
     }
 }
 
+async function buildDubbedIndex(movies, domain) {
+    // Fetch from isaidub.green - Tamil All Dubbed Movies page
+    const pageUrl = `https://${domain}/tamil-dubbed-hollywood-movies/`;
+    let currentPage = 1;
+    let totalPages = 1;
+    
+    while (currentPage <= totalPages && currentPage <= 5) {
+        const url = currentPage === 1 ? pageUrl : `${pageUrl}?page=${currentPage}`;
+        
+        try {
+            const html = await fetchHTML(url);
+            const $ = cheerio.load(html);
+            
+            // Dubbed movies: <a href="/movie/slug/" class="movie-item">
+            $('a.movie-item[href*="/movie/"]').each((i, el) => {
+                const $el = $(el);
+                const href = $el.attr('href');
+                const poster = $el.find('img').attr('src') || '';
+                if (href) {
+                    const fullUrl = resolveUrl(href, url);
+                    const slug = fullUrl.replace(`https://${domain}/`, '').replace(/\/$/, '');
+                    
+                    // Only add if it's a dubbed movie or series
+                    if (slug.includes('-tamil-dubbed-movie') || slug.includes('-tamil-dubbed-web-series')) {
+                        // Strip "movie/" prefix for isaidub.green URLs
+                        const cleanSlug = slug.replace(/^movie\//, '');
+                        const { title, year } = parseSlug(cleanSlug);
+                        if (title && title.length >= 2) {
+                            // Avoid duplicates
+                            if (!movies.some(m => m.slug === slug.toLowerCase())) {
+                                movies.push({
+                                    id: `isaidub:${fullUrl}`,
+                                    type: slug.includes('-tamil-dubbed-web-series') ? 'series' : 'movie',
+                                    name: title,
+                                    releaseInfo: year,
+                                    url: fullUrl,
+                                    slug: slug.toLowerCase(),
+                                    titleLower: title.toLowerCase(),
+                                    poster: poster.startsWith('http') ? poster : (poster ? `https://${domain}${poster}` : ''),
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+            
+            // Check for pagination on first page
+            if (currentPage === 1) {
+                const paginationLinks = $('.pagination a[href*="?page="]');
+                if (paginationLinks.length > 0) {
+                    const pages = paginationLinks.map((i, el) => {
+                        const href = $(el).attr('href') || '';
+                        const match = href.match(/\?page=(\d+)/);
+                        return match ? parseInt(match[1]) : 1;
+                    }).get();
+                    totalPages = Math.max(...pages);
+                }
+            }
+            
+            currentPage++;
+        } catch (err) {
+            console.error(`Failed to fetch ${url}: ${err.message}`);
+            break;
+        }
+    }
+}
+
 function getIndexPath(domain) {
     return path.join(__dirname, `index-${domain.replace(/[^a-z0-9.-]/gi, '_')}-${INDEX_CACHE_VERSION}.json`);
 }
@@ -332,7 +400,12 @@ async function getMovieIndex(domain, latestUrl = '/moviesda-tamil-movies-2026/')
     }
     console.log(`  + A-Z: ${movies.length} movies total`);
     
-    const result = { movies, latestMovies };
+    // Source 4: Dubbed movies from isaidub.green
+    const dubbedMovies = [];
+    await buildDubbedIndex(dubbedMovies, DUBBED_DOMAIN);
+    console.log(`  + dubbed: ${dubbedMovies.length} movies from ${DUBBED_DOMAIN}`);
+    
+    const result = { movies, latestMovies, dubbedMovies };
     cache.set(cacheKey, { data: result, time: Date.now() });
     try {
         fs.writeFileSync(getIndexPath(domain), JSON.stringify({ time: Date.now(), movies: result }));
@@ -681,15 +754,19 @@ const builder = new addonBuilder({
         { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [] },
         { type: 'series', id: 'moviesda-latest-series', name: 'Moviesda Latest Series', extra: [] },
         { type: 'movie', id: 'moviesda-search', name: 'Moviesda Search', extra: [{ name: 'search', isRequired: true }] },
-        { type: 'series', id: 'moviesda-series-search', name: 'Moviesda Series Search', extra: [{ name: 'search', isRequired: true }] }
+        { type: 'series', id: 'moviesda-series-search', name: 'Moviesda Series Search', extra: [{ name: 'search', isRequired: true }] },
+        { type: 'movie', id: 'dubbed-latest', name: 'Dubbed Movies', extra: [] },
+        { type: 'series', id: 'dubbed-latest-series', name: 'Dubbed Series', extra: [] },
+        { type: 'movie', id: 'dubbed-search', name: 'Dubbed Search', extra: [{ name: 'search', isRequired: true }] },
+        { type: 'series', id: 'dubbed-series-search', name: 'Dubbed Series Search', extra: [{ name: 'search', isRequired: true }] }
     ],
     resources: [
-        { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:'] },
-        { name: 'meta', types: ['movie', 'series'], idPrefixes: ['moviesda:'] },
+        { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:'] },
+        { name: 'meta', types: ['movie', 'series'], idPrefixes: ['moviesda:', 'isaidub:'] },
         'catalog'
     ],
     types: ['movie', 'series'],
-    idPrefixes: ['moviesda:']
+    idPrefixes: ['moviesda:', 'isaidub:']
 });
 
 builder.defineCatalogHandler(async (args) => {
@@ -703,15 +780,27 @@ builder.defineCatalogHandler(async (args) => {
         const indexData = await getMovieIndex(domain, config.latestUrl);
         const allMovies = indexData.movies || indexData; // backward compat
         const latestMovies = indexData.latestMovies || [];
+        const dubbedMovies = indexData.dubbedMovies || [];
 
         let results;
         if (query && query.length >= 2) {
-            results = await searchIndex(query, domain, config.latestUrl);
+            // Search in both moviesda and dubbed indexes
+            const moviesdaResults = await searchIndex(query, domain, config.latestUrl);
+            const dubbedResults = dubbedMovies.filter(m => {
+                const q = query.toLowerCase();
+                return m.name.toLowerCase().includes(q) || m.slug.includes(q.replace(/\s+/g, '-'));
+            });
+            results = [...moviesdaResults, ...dubbedResults];
         } else if (id === 'moviesda-latest') {
             // Latest movies from yearly archive page (same order as site)
             results = [...latestMovies].filter(m => m.type === 'movie');
         } else if (id === 'moviesda-latest-series') {
             results = [...latestMovies].filter(m => m.type === 'series');
+        } else if (id === 'dubbed-latest') {
+            // Dubbed movies
+            results = [...dubbedMovies].filter(m => m.type === 'movie');
+        } else if (id === 'dubbed-latest-series') {
+            results = [...dubbedMovies].filter(m => m.type === 'series');
         } else {
             // Fallback: all movies reversed (newest additions last in combined index)
             results = [...allMovies].reverse();
@@ -792,6 +881,9 @@ builder.defineStreamHandler(async (args) => {
             timing('imdb mapping', startedAt);
         } else if (id.startsWith('moviesda:')) {
             movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
+        } else if (id.startsWith('isaidub:')) {
+            // Dubbed content from isaidub.green - no rewriting needed
+            movieUrl = id.replace('isaidub:', '');
         } else {
             return { streams: [] };
         }
