@@ -7,7 +7,7 @@ Stream Tamil movies and web series from Moviesda in Stremio. Everyone uses one s
 - **One shared install page:** <https://moviesda-stremio-addon.onrender.com/>
 - **Direct manifest:** <https://moviesda-stremio-addon.onrender.com/manifest.json>
 
-The install page shows the domain currently in use and has a single "Install in Stremio" button for all users.
+The install page shows the domain currently in use and has a single "Install in Stremio" button for all users. After installing, Moviesda streams appear under normal Stremio/Cinemeta movie and series search results, like Torrentio.
 
 ## Change the domain for everyone
 
@@ -55,4 +55,8 @@ Brave search was removed because it was inaccurate and rate-limited. The addon b
 2. `https://<domain>/tamil-latest-updates/`
 3. `https://<domain>/tamil-movies/a/` … `/z/`
 
-That is ~900 titles, cached in memory for 6 hours and persisted to `index-<domain>.json`. Streams follow the site's folder chain down to a direct MP4 and are returned highest quality first (1080p → 720p → 480p → 360p). Host links are time-limited; reopening the stream list generates fresh ones.
+That is ~900 titles, cached in memory for 6 hours and persisted to `index-<domain>.json`.
+
+Like Torrentio, the addon's stream handler accepts Cinemeta/IMDb IDs (`tt...`). When Stremio asks for streams for a movie or series you found in normal search, the addon reads the Cinemeta title/year, finds the matching Moviesda page in its local index, and returns direct streams. Custom `moviesda:` IDs from the addon's own catalogs still work too.
+
+Streams follow the site's folder chain down to a direct MP4 and are returned highest quality first (1080p → 720p → 480p → 360p). Host links are time-limited; reopening the stream list generates fresh ones.

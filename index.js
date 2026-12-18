@@ -9,6 +9,7 @@ const { getGlobalDomain, CONFIG_URL } = require('./globalConfig');
 
 // ============ CONFIGURATION ============
 const DEFAULT_DOMAIN = 'moviesda37.com';
+const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
 
 // In-memory cache
 const cache = new Map();
@@ -272,6 +273,96 @@ async function searchIndex(query, domain) {
     return results;
 }
 
+// ============ CINEMETA (IMDB) MATCHING ============
+// Torrentio-style: it has no catalogs of its own; it answers stream requests for
+// Cinemeta's tt IDs. We do the same, by mapping a Cinemeta title/year to the
+// matching Moviesda page from our local index.
+function normalizeTitle(value) {
+    return String(value || '')
+        .toLowerCase()
+        .replace(/\(.*?\)/g, ' ')
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+}
+
+function titleMatchScore(metaTitle, metaYear, movie) {
+    const a = normalizeTitle(metaTitle);
+    const b = normalizeTitle(movie.name);
+    if (!a || !b) return 0;
+
+    let score = 0;
+    if (a === b) score = 100;
+    else if (a.startsWith(b) || b.startsWith(a)) score = 85;
+    else if (a.includes(b) || b.includes(a)) score = 75;
+    else {
+        const aWords = a.split(' ').filter(w => w.length > 2);
+        const bWords = new Set(b.split(' ').filter(w => w.length > 2));
+        const overlap = aWords.filter(w => bWords.has(w)).length;
+        if (!aWords.length) return 0;
+        score = (overlap / aWords.length) * 70;
+    }
+
+    const yearA = String(metaYear || '').match(/\d{4}/)?.[0];
+    const yearB = String(movie.releaseInfo || '').match(/\d{4}/)?.[0];
+    if (yearA && yearB) {
+        if (yearA === yearB) score += 20;
+        else if (Math.abs(Number(yearA) - Number(yearB)) > 1) score -= 30;
+    }
+    return score;
+}
+
+async function getCinemetaMeta(type, imdbId) {
+    const cacheKey = `cinemeta:${type}:${imdbId}`;
+    const cached = getCache(cacheKey);
+    if (cached) return cached;
+
+    const types = type === 'series' ? ['series', 'movie'] : ['movie', 'series'];
+    for (const candidateType of types) {
+        try {
+            const response = await got(`${CINEMETA_BASE}/meta/${candidateType}/${imdbId}.json`, {
+                timeout: { request: 15000 },
+                retry: { limit: 1 },
+                headers: { 'User-Agent': 'moviesda-stremio-addon' },
+            });
+            const meta = JSON.parse(response.body).meta;
+            if (meta && meta.name) {
+                setCache(cacheKey, meta);
+                return meta;
+            }
+        } catch { /* try the other type */ }
+    }
+    return null;
+}
+
+async function findMoviesdaUrl(type, rawImdbId, domain) {
+    const imdbId = String(rawImdbId || '').match(/tt\d+/)?.[0];
+    if (!imdbId) return null;
+
+    const cacheKey = `imdb:${type}:${imdbId}:${domain}`;
+    const cached = getCache(cacheKey);
+    if (cached !== null) return cached;
+
+    const meta = await getCinemetaMeta(type, imdbId);
+    if (!meta) return null;
+
+    const movies = await getMovieIndex(domain);
+    let best = null;
+    let bestScore = 0;
+    for (const movie of movies) {
+        if (type && movie.type !== type) continue;
+        const score = titleMatchScore(meta.name, meta.releaseInfo || meta.year, movie);
+        if (score > bestScore) {
+            bestScore = score;
+            best = movie;
+        }
+    }
+
+    const url = bestScore >= 60 ? best.url : null;
+    setCache(cacheKey, url);
+    if (url) console.log(`Mapped ${imdbId} (${meta.name}) -> ${url}`);
+    return url;
+}
+
 // ============ FOLDER TRAVERSAL FOR STREAMS ============
 async function getFolderLinks(pageUrl) {
     const cacheKey = `folders:${pageUrl}`;
@@ -425,15 +516,19 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
 const builder = new addonBuilder({
     id: 'org.stremio.moviesda',
     name: 'Moviesda Tamil Movies',
-    version: '2.0.0',
-    description: 'Stream Tamil movies from Moviesda. Search powered by the site sitemap. One shared domain for all users.',
+    version: '2.1.0',
+    description: 'Direct Moviesda streams on Cinemeta movies and series. One shared domain for all users.',
     catalogs: [
         { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [] },
         { type: 'series', id: 'moviesda-latest-series', name: 'Moviesda Latest Series', extra: [] },
         { type: 'movie', id: 'moviesda-search', name: 'Moviesda Search', extra: [{ name: 'search', isRequired: true }] },
         { type: 'series', id: 'moviesda-series-search', name: 'Moviesda Series Search', extra: [{ name: 'search', isRequired: true }] }
     ],
-    resources: ['stream', 'meta', 'catalog'],
+    resources: [
+        { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:'] },
+        { name: 'meta', types: ['movie', 'series'], idPrefixes: ['moviesda:'] },
+        'catalog'
+    ],
     types: ['movie', 'series'],
     idPrefixes: ['moviesda:']
 });
@@ -509,11 +604,21 @@ builder.defineMetaHandler(async (args) => {
 });
 
 builder.defineStreamHandler(async (args) => {
-    const { id } = args;
+    const { type, id } = args;
     const domain = await getGlobalDomain();
-    const movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
 
     try {
+        let movieUrl;
+        if (id.startsWith('tt')) {
+            // Cinemeta search result: map its IMDb ID to the matching Moviesda page.
+            movieUrl = await findMoviesdaUrl(type, id, domain);
+            if (!movieUrl) return { streams: [] };
+        } else if (id.startsWith('moviesda:')) {
+            movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
+        } else {
+            return { streams: [] };
+        }
+
         const streams = await traverseFolders(movieUrl);
         const unique = [];
         const seen = new Set();
@@ -536,7 +641,7 @@ builder.defineStreamHandler(async (args) => {
     }
 });
 
-module.exports = { getMovieIndex, searchIndex, traverseFolders, rewriteMovieUrl };
+module.exports = { getMovieIndex, searchIndex, traverseFolders, rewriteMovieUrl, findMoviesdaUrl };
 
 // ============ WEB SERVER / INSTALL PAGE ============
 function landingPage(host, manifestUrl, domain) {

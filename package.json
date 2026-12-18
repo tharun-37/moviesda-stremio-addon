@@ -1,7 +1,7 @@
 {
   "name": "moviesda-addon",
-  "version": "2.0.0",
-  "description": "Stremio addon for Moviesda Tamil movies with configurable domain, local sitemap search, and direct MP4 streams",
+  "version": "2.1.0",
+  "description": "Stremio addon that attaches direct Moviesda streams to Cinemeta movie and series results",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
@@ -19,6 +19,7 @@
   "type": "commonjs",
   "dependencies": {
     "cheerio": "^1.2.0",
+    "express": "^4.22.3",
     "got": "^14.6.6",
     "stremio-addon-sdk": "^1.6.10"
   }
