@@ -15,7 +15,7 @@ const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
 const cache = new Map();
 const CACHE_TTL = 1000 * 60 * 30; // 30 minutes
 const INDEX_TTL = 1000 * 60 * 60 * 6; // 6 hours for movie index
-const INDEX_CACHE_VERSION = 'v2'; // bump to invalidate old cached index files
+const INDEX_CACHE_VERSION = 'v3'; // bump to invalidate old cached index files
 
 // ============ UTILITIES ============
 function getCache(key, ttl = CACHE_TTL) {
@@ -647,7 +647,7 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
 const builder = new addonBuilder({
     id: 'org.stremio.moviesda',
     name: 'Moviesda Tamil Movies',
-    version: '2.1.2',
+    version: '2.1.3',
     description: 'Direct Moviesda streams on Cinemeta movies and series. One shared domain for all users.',
     catalogs: [
         { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [] },
