@@ -177,7 +177,7 @@ async function fetchHTML(url, timeoutMs = 30000) {
 }
 
 // ============ MOVIE INDEX (from sitemap + A-Z listings + latest) ============
-function addMovieToList(movies, url, domain) {
+function addMovieToList(movies, url, domain, poster = '') {
     if (!url.includes(domain)) return false;
     
     const slug = url.replace(`https://${domain}/`, '').replace(/\/$/, '');
@@ -199,6 +199,7 @@ function addMovieToList(movies, url, domain) {
         url: url,
         slug: slug.toLowerCase(),
         titleLower: title.toLowerCase(),
+        poster: poster,
     });
     return true;
 }
@@ -222,10 +223,12 @@ async function buildIndexFromYearlyArchive(movies, pageUrl, domain) {
     try {
         const html = await fetchHTML(pageUrl);
         const $ = cheerio.load(html);
-        // Yearly archive: <a href="/slug/" class="movie-item">
+        // Yearly archive: <a href="/slug/" class="movie-item"> containing <img src="..." class="movie-poster">
         $('a.movie-item[href*="-movie/"], a.movie-item[href*="-web-series/"]').each((i, el) => {
-            const href = $(el).attr('href');
-            if (href) addMovieToList(movies, resolveUrl(href, pageUrl), domain);
+            const $el = $(el);
+            const href = $el.attr('href');
+            const poster = $el.find('img.movie-poster').attr('src') || '';
+            if (href) addMovieToList(movies, resolveUrl(href, pageUrl), domain, poster);
         });
     } catch (err) {
         console.error(`Failed to fetch ${pageUrl}: ${err.message}`);
@@ -696,7 +699,7 @@ builder.defineCatalogHandler(async (args) => {
                     id: r.id,
                     type: r.type,
                     name: r.name,
-                    poster: '',
+                    poster: r.poster ? (r.poster.startsWith('http') ? r.poster : `https://${domain}${r.poster}`) : '',
                     releaseInfo: r.releaseInfo,
                 }))
         };
