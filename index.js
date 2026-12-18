@@ -218,6 +218,20 @@ async function buildIndexFromListPage(movies, pageUrl, domain) {
     }
 }
 
+async function buildIndexFromYearlyArchive(movies, pageUrl, domain) {
+    try {
+        const html = await fetchHTML(pageUrl);
+        const $ = cheerio.load(html);
+        // Yearly archive: <a href="/slug/" class="movie-item">
+        $('a.movie-item[href*="-movie/"], a.movie-item[href*="-web-series/"]').each((i, el) => {
+            const href = $(el).attr('href');
+            if (href) addMovieToList(movies, resolveUrl(href, pageUrl), domain);
+        });
+    } catch (err) {
+        console.error(`Failed to fetch ${pageUrl}: ${err.message}`);
+    }
+}
+
 function getIndexPath(domain) {
     return path.join(__dirname, `index-${domain.replace(/[^a-z0-9.-]/gi, '_')}-${INDEX_CACHE_VERSION}.json`);
 }
@@ -272,9 +286,10 @@ async function getMovieIndex(domain) {
         console.error(`  sitemap failed: ${err.message}`);
     }
     
-    // Source 2: latest updates page — track separately for "Latest" catalogs
+    // Source 2: yearly archive page — track separately for "Latest" catalogs
+    // This page shows movies in the same order as the site's latest section
     const latestPageMovies = [];
-    await buildIndexFromListPage(latestPageMovies, `https://${domain}/tamil-latest-updates/`, domain);
+    await buildIndexFromYearlyArchive(latestPageMovies, `https://${domain}/moviesda-tamil-movies-2026/`, domain);
     // Merge into main list (avoiding duplicates)
     for (const m of latestPageMovies) {
         if (!movies.some(x => x.slug === m.slug)) movies.push(m);
@@ -664,10 +679,10 @@ builder.defineCatalogHandler(async (args) => {
         if (query && query.length >= 2) {
             results = await searchIndex(query, domain);
         } else if (id === 'moviesda-latest') {
-            // Latest movies from dedicated latest-updates page (newest first)
-            results = [...latestMovies].filter(m => m.type === 'movie').reverse();
+            // Latest movies from yearly archive page (same order as site)
+            results = [...latestMovies].filter(m => m.type === 'movie');
         } else if (id === 'moviesda-latest-series') {
-            results = [...latestMovies].filter(m => m.type === 'series').reverse();
+            results = [...latestMovies].filter(m => m.type === 'series');
         } else {
             // Fallback: all movies reversed (newest additions last in combined index)
             results = [...allMovies].reverse();
