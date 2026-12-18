@@ -539,8 +539,8 @@ async function getFolderLinks(pageUrl) {
 
         const links = [];
         // moviesda: .f a, a[href*="-movie/"], a[href*="-web-series/"]
-        // isaidub: a[href*="/movie/"] (for original, quality folders)
-        $('.f a, a[href*="-movie/"], a[href*="-web-series/"], a[href*="/movie/"][href*="-original"], a[href*="/movie/"][href*="-1080p"], a[href*="/movie/"][href*="-720p"], a[href*="/movie/"][href*="-360p"]').each((i, el) => {
+        // isaidub: a[href*="/movie/"] (for original, season, quality folders)
+        $('.f a, a[href*="-movie/"], a[href*="-web-series/"], a[href*="/movie/"][href*="-original"], a[href*="/movie/"][href*="-season"], a[href*="/movie/"][href*="-1080p"], a[href*="/movie/"][href*="-720p"], a[href*="/movie/"][href*="-360p"]').each((i, el) => {
             const $el = $(el);
             const href = $el.attr('href');
             const text = $el.text().trim();
