@@ -8,9 +8,8 @@ const got = require('got').default;
 const DEFAULT_CONFIG_URL = 'https://raw.githubusercontent.com/tharun-37/moviesda-config/main/domain.json';
 const CONFIG_URL = process.env.GLOBAL_CONFIG_URL || DEFAULT_CONFIG_URL;
 const CACHE_MS = 30 * 1000;
+const FAILURE_CACHE_MS = 5 * 60 * 1000;
 
-// raw.githubusercontent.com caches branch URLs for minutes, so read through
-// the GitHub contents API (with ETag/304 support) when the URL is a GitHub raw URL.
 function toApiUrl(rawUrl) {
     const match = rawUrl.match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.+)$/);
     if (!match) return null;
@@ -18,11 +17,28 @@ function toApiUrl(rawUrl) {
     return `https://api.github.com/repos/${owner}/${repo}/contents/${filePath}?ref=${branch}`;
 }
 
+function toCdnUrl(rawUrl) {
+    const match = rawUrl.match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.+)$/);
+    if (!match) return null;
+    const [, owner, repo, branch, filePath] = match;
+    return `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${branch}/${filePath}`;
+}
+
+function toGithubRawUrl(rawUrl) {
+    const match = rawUrl.match(/^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.+)$/);
+    if (!match) return null;
+    const [, owner, repo, branch, filePath] = match;
+    return `https://github.com/${owner}/${repo}/raw/${branch}/${filePath}`;
+}
+
 const API_URL = toApiUrl(CONFIG_URL);
+const CDN_URL = toCdnUrl(CONFIG_URL);
+const GITHUB_RAW_URL = toGithubRawUrl(CONFIG_URL);
 
 let cachedDomain = null;
 let fetchedAt = 0;
 let etag = null;
+let lastFailureAt = 0;
 
 function normalizeDomain(value) {
     if (!value || typeof value !== 'string') return null;
@@ -46,54 +62,96 @@ function parseConfigBody(body) {
     return normalizeDomain(raw);
 }
 
-async function fetchConfigBody() {
+async function fetchViaApi() {
+    if (!API_URL) throw new Error('no GitHub API URL');
     const headers = {
         'User-Agent': 'moviesda-stremio-addon',
         Accept: 'application/vnd.github+json',
     };
+    if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
     if (etag) headers['If-None-Match'] = etag;
 
-    const response = await got(API_URL || `${CONFIG_URL}?t=${Date.now()}`, {
+    const response = await got(API_URL, {
         headers,
-        timeout: { request: 10000 },
-        retry: { limit: 1 },
+        timeout: { request: 5000 },
+        retry: { limit: 0 },
         throwHttpErrors: false,
         cache: false,
     });
 
-    if (response.statusCode === 304) return null; // unchanged; 304s don't count against GitHub's rate limit
-    if (!response.ok) throw new Error(`HTTP ${response.statusCode}`);
+    if (response.statusCode === 304) return null; // unchanged; no rate-limit cost
+    if (!response.ok) throw new Error(`GitHub API HTTP ${response.statusCode}`);
 
-    if (API_URL) {
-        etag = response.headers.etag || null;
-        const payload = JSON.parse(response.body);
-        return Buffer.from(payload.content.replace(/\s/g, ''), 'base64').toString('utf8');
-    }
+    etag = response.headers.etag || null;
+    const payload = JSON.parse(response.body);
+    return Buffer.from(payload.content.replace(/\s/g, ''), 'base64').toString('utf8');
+}
+
+async function fetchViaPlain(url, label) {
+    if (!url) throw new Error(`no ${label} URL`);
+    const separator = url.includes('?') ? '&' : '?';
+    // Cache-bust: an owner change must reach every install quickly.
+    const response = await got(`${url}${separator}t=${Date.now()}`, {
+        headers: {
+            'User-Agent': 'moviesda-stremio-addon',
+            'Cache-Control': 'no-cache',
+        },
+        timeout: { request: 5000 },
+        retry: { limit: 0 },
+        throwHttpErrors: false,
+        cache: false,
+    });
+
+    if (!response.ok) throw new Error(`${label} HTTP ${response.statusCode}`);
     return response.body;
 }
 
+async function fetchConfigBody() {
+    const errors = [];
+
+    // jsDelivr reads the same public GitHub file and is not rate-limited like
+    // raw.githubusercontent.com / api.github.com on shared hosting IPs.
+    for (const [url, label] of [
+        [CDN_URL, 'jsDelivr'],
+        [CONFIG_URL, 'raw'],
+        [GITHUB_RAW_URL, 'github.com raw'],
+        [API_URL, 'GitHub API'],
+    ]) {
+        if (!url) continue;
+        try {
+            return await fetchViaPlain(url, label);
+        } catch (err) {
+            errors.push(err.message);
+        }
+    }
+
+    throw new Error(errors.join(' | '));
+}
+
 async function getGlobalDomain(force = false) {
-    if (!force && cachedDomain && Date.now() - fetchedAt < CACHE_MS) {
+    const ttl = lastFailureAt ? FAILURE_CACHE_MS : CACHE_MS;
+    if (!force && cachedDomain && Date.now() - fetchedAt < ttl) {
         return cachedDomain;
     }
 
     try {
         const body = await fetchConfigBody();
-        if (body === null) {
-            fetchedAt = Date.now();
-            return cachedDomain || normalizeDomain(process.env.MOVIESDA_DOMAIN) || 'moviesda37.com';
-        }
         const domain = parseConfigBody(body);
         if (domain) {
             cachedDomain = domain;
             fetchedAt = Date.now();
+            lastFailureAt = 0;
             return domain;
         }
-        console.error(`Global config contained no valid domain: ${body.slice(0, 120)}`);
+        throw new Error('config contained no valid domain');
     } catch (err) {
-        console.error(`Could not fetch global domain (${CONFIG_URL}): ${err.message}`);
+        const shouldLog = !lastFailureAt || Date.now() - lastFailureAt >= FAILURE_CACHE_MS;
+        if (shouldLog) console.error(`Could not fetch global domain: ${err.message}`);
+        lastFailureAt = Date.now();
+        fetchedAt = Date.now();
     }
 
+    // Last known value keeps existing users working if GitHub is briefly down.
     return cachedDomain || normalizeDomain(process.env.MOVIESDA_DOMAIN) || 'moviesda37.com';
 }
 

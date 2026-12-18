@@ -30,6 +30,41 @@ function setCache(key, data) {
     cache.set(key, { data, time: Date.now() });
 }
 
+const DEBUG_TIMING = process.env.DEBUG_TIMING === '1';
+function timing(label, startedAt) {
+    if (DEBUG_TIMING) console.log(`TIMING ${label}: ${Date.now() - startedAt}ms`);
+}
+
+// Collapse simultaneous requests for the same URL into one network call.
+const inflight = new Map();
+
+async function cachedRequest(key, ttl, fn) {
+    const cached = getCache(key, ttl);
+    if (cached !== null) return cached;
+    if (inflight.has(key)) return inflight.get(key);
+
+    const promise = (async () => {
+        const value = await fn();
+        setCache(key, value);
+        return value;
+    })().finally(() => inflight.delete(key));
+
+    inflight.set(key, promise);
+    return promise;
+}
+
+async function mapLimit(items, limit, fn) {
+    const results = new Array(items.length);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (next < items.length) {
+            const index = next++;
+            results[index] = await fn(items[index], index);
+        }
+    }));
+    return results;
+}
+
 function extractDomain(url) {
     try {
         return new URL(url).hostname.replace('www.', '');
@@ -125,7 +160,7 @@ const USER_AGENTS = [
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
 ];
 
-async function fetchHTML(url) {
+async function fetchHTML(url, timeoutMs = 30000) {
     const ua = USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
     const response = await got(url, {
         headers: {
@@ -133,9 +168,9 @@ async function fetchHTML(url) {
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': 'en-US,en;q=0.9',
         },
-        timeout: { request: 30000 },
+        timeout: { request: timeoutMs },
         followRedirect: true,
-        retry: { limit: 2, statusCodes: [500, 502, 503, 504] },
+        retry: timeoutMs >= 30000 ? { limit: 2, statusCodes: [500, 502, 503, 504] } : { limit: 0 },
     });
     return response.body;
 }
@@ -312,100 +347,107 @@ function titleMatchScore(metaTitle, metaYear, movie) {
 }
 
 async function getCinemetaMeta(type, imdbId) {
-    const cacheKey = `cinemeta:${type}:${imdbId}`;
-    const cached = getCache(cacheKey);
-    if (cached) return cached;
-
-    const types = type === 'series' ? ['series', 'movie'] : ['movie', 'series'];
-    for (const candidateType of types) {
-        try {
-            const response = await got(`${CINEMETA_BASE}/meta/${candidateType}/${imdbId}.json`, {
-                timeout: { request: 15000 },
-                retry: { limit: 1 },
-                headers: { 'User-Agent': 'moviesda-stremio-addon' },
-            });
-            const meta = JSON.parse(response.body).meta;
-            if (meta && meta.name) {
-                setCache(cacheKey, meta);
-                return meta;
-            }
-        } catch { /* try the other type */ }
-    }
-    return null;
+    return cachedRequest(`cinemeta:${type}:${imdbId}`, CACHE_TTL, async () => {
+        const types = type === 'series' ? ['series', 'movie'] : ['movie', 'series'];
+        for (const candidateType of types) {
+            try {
+                const response = await got(`${CINEMETA_BASE}/meta/${candidateType}/${imdbId}.json`, {
+                    timeout: { request: 8000 },
+                    retry: { limit: 0 },
+                    headers: { 'User-Agent': 'moviesda-stremio-addon' },
+                });
+                const meta = JSON.parse(response.body).meta;
+                if (meta && meta.name) return meta;
+            } catch { /* try the other type */ }
+        }
+        return null;
+    });
 }
 
 async function findMoviesdaUrl(type, rawImdbId, domain) {
     const imdbId = String(rawImdbId || '').match(/tt\d+/)?.[0];
     if (!imdbId) return null;
 
-    const cacheKey = `imdb:${type}:${imdbId}:${domain}`;
-    const cached = getCache(cacheKey);
-    if (cached !== null) return cached;
+    return cachedRequest(`imdb:${type}:${imdbId}:${domain}`, CACHE_TTL, async () => {
+        const meta = await getCinemetaMeta(type, imdbId);
+        if (!meta) return null;
 
-    const meta = await getCinemetaMeta(type, imdbId);
-    if (!meta) return null;
-
-    const movies = await getMovieIndex(domain);
-    let best = null;
-    let bestScore = 0;
-    for (const movie of movies) {
-        if (type && movie.type !== type) continue;
-        const score = titleMatchScore(meta.name, meta.releaseInfo || meta.year, movie);
-        if (score > bestScore) {
-            bestScore = score;
-            best = movie;
+        const movies = await getMovieIndex(domain);
+        let best = null;
+        let bestScore = 0;
+        for (const movie of movies) {
+            if (type && movie.type !== type) continue;
+            const score = titleMatchScore(meta.name, meta.releaseInfo || meta.year, movie);
+            if (score > bestScore) {
+                bestScore = score;
+                best = movie;
+            }
         }
-    }
 
-    const url = bestScore >= 60 ? best.url : null;
-    setCache(cacheKey, url);
-    if (url) console.log(`Mapped ${imdbId} (${meta.name}) -> ${url}`);
-    return url;
+        const url = bestScore >= 60 ? best.url : null;
+        if (url) console.log(`Mapped ${imdbId} (${meta.name}) -> ${url}`);
+        return url;
+    });
 }
 
 // ============ FOLDER TRAVERSAL FOR STREAMS ============
 async function getFolderLinks(pageUrl) {
-    const cacheKey = `folders:${pageUrl}`;
-    const cached = getCache(cacheKey);
-    if (cached) return cached;
+    return cachedRequest(`folders:${pageUrl}`, CACHE_TTL, async () => {
+        const html = await fetchHTML(pageUrl, 12000);
+        const $ = cheerio.load(html);
 
-    const html = await fetchHTML(pageUrl);
-    const $ = cheerio.load(html);
-
-    const links = [];
-    $('.f a, a[href*="-movie/"], a[href*="-web-series/"]').each((i, el) => {
-        const $el = $(el);
-        const href = $el.attr('href');
-        const text = $el.text().trim();
-        if (href && text && !text.toLowerCase().includes('a-z') && !text.toLowerCase().includes('category')) {
-            links.push({ text, url: resolveUrl(href, pageUrl) });
-        }
+        const links = [];
+        $('.f a, a[href*="-movie/"], a[href*="-web-series/"]').each((i, el) => {
+            const $el = $(el);
+            const href = $el.attr('href');
+            const text = $el.text().trim();
+            if (href && text && !text.toLowerCase().includes('a-z') && !text.toLowerCase().includes('category')) {
+                links.push({ text, url: resolveUrl(href, pageUrl) });
+            }
+        });
+        return links;
     });
-
-    setCache(cacheKey, links);
-    return links;
 }
 
 async function getDownloadLinks(pageUrl) {
-    const cacheKey = `downloads:${pageUrl}`;
-    const cached = getCache(cacheKey);
-    if (cached) return cached;
+    return cachedRequest(`downloads:${pageUrl}`, CACHE_TTL, async () => {
+        const html = await fetchHTML(pageUrl, 12000);
+        const $ = cheerio.load(html);
 
-    const html = await fetchHTML(pageUrl);
-    const $ = cheerio.load(html);
-
-    const links = [];
-    $('.folder a.coral, .dlink a, a[href*="/download/"]').each((i, el) => {
-        const $el = $(el);
-        const href = $el.attr('href');
-        const text = $el.text().trim();
-        if (href && (href.includes('/download/') || href.includes('moviespage'))) {
-            links.push({ text: text || 'Download', url: resolveUrl(href, pageUrl) });
-        }
+        const links = [];
+        $('.folder a.coral, .dlink a, a[href*="/download/"]').each((i, el) => {
+            const $el = $(el);
+            const href = $el.attr('href');
+            const text = $el.text().trim();
+            if (href && (href.includes('/download/') || href.includes('moviespage'))) {
+                links.push({ text: text || 'Download', url: resolveUrl(href, pageUrl) });
+            }
+        });
+        return links;
     });
+}
 
-    setCache(cacheKey, links);
-    return links;
+// Fast path: from a moviesda37.com download page, extract the moviespage.xyz ID
+// and go directly to play.onestream.today/stream/page/{ID} which has <video><source src=...>
+async function resolveOnestreamSource(downloadPageUrl) {
+    try {
+        const html = await fetchHTML(downloadPageUrl, 8000);
+        const $ = cheerio.load(html);
+        // Find the download.moviespage.xyz link
+        const moviespageLink = $('a[href*="download.moviespage.xyz/download/file/"]').first().attr('href');
+        if (!moviespageLink) return null;
+        const idMatch = moviespageLink.match(/\/download\/file\/(\d+)/i);
+        if (!idMatch) return null;
+        const id = idMatch[1];
+        const onestreamUrl = `https://play.onestream.today/stream/page/${id}`;
+        const onestreamHtml = await fetchHTML(onestreamUrl, 8000);
+        const $onestream = cheerio.load(onestreamHtml);
+        const source = $onestream('video source[src]').first().attr('src');
+        if (source) return resolveUrl(source, onestreamUrl);
+    } catch {
+        // fall back to normal chain
+    }
+    return null;
 }
 
 // Follow the site's link chain to an actual playable media URL:
@@ -413,103 +455,152 @@ async function getDownloadLinks(pageUrl) {
 // -> play.onestream.today -> <video><source src=...> -> direct MP4
 const STREAM_CACHE_TTL = 1000 * 60 * 2;
 
-async function getStreamUrl(downloadPageUrl) {
-    const cacheKey = `stream:${downloadPageUrl}`;
-    const cached = getCache(cacheKey, STREAM_CACHE_TTL);
-    if (cached) return cached;
+// Follow redirects only until response headers arrive. Range GET avoids the
+// CDN 403 that HEAD receives; destroying the stream avoids downloading the file.
+function probeMediaUrl(url) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (result) => {
+            if (settled) return;
+            settled = true;
+            resolve(result);
+        };
 
-    let current = downloadPageUrl;
-    let mediaUrl = null;
-    const visited = new Set();
-
-    for (let hop = 0; hop < 8; hop++) {
-        if (visited.has(current)) break;
-        visited.add(current);
-
-        if (/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(current) || /(download|open)\.php\?.*stream=1/i.test(current)) {
-            mediaUrl = current;
-            break;
+        let request;
+        try {
+            request = got.stream(url, {
+                followRedirect: true,
+                timeout: { request: 5000 },
+                retry: { limit: 0 },
+                headers: { 'User-Agent': USER_AGENTS[0], Range: 'bytes=0-0' },
+            });
+        } catch {
+            return finish({ url, ok: false, contentType: '' });
         }
 
-        const html = await fetchHTML(current);
-        const $ = cheerio.load(html);
-
-        // Player page: <video><source src="..." type="video/mp4"></video>
-        const source = $('video source[src], source[src]').first().attr('src') || $('video[src]').first().attr('src');
-        if (source) {
-            current = resolveUrl(source, current);
-            continue;
-        }
-
-        // Prefer "Watch Online" / stream links over plain download links
-        const selectors = [
-            'a[href*="onestream.today/stream/page/"]',
-            'a[href*="stream/page/"]',
-            'a[href*="downloadpage.xyz/download/page/"]',
-            'a[href*="moviespage.xyz/download/file/"]',
-        ];
-        let next = null;
-        for (const selector of selectors) {
-            next = $(selector).first().attr('href');
-            if (next) break;
-        }
-        if (!next) break;
-        current = resolveUrl(next, current);
-    }
-
-    mediaUrl = mediaUrl || current;
-
-    // Resolve redirects to the final media file without downloading it.
-    // Use a 1-byte Range GET: some CDNs answer HEAD with 403 but allow ranged GETs.
-    try {
-        const probe = await got(mediaUrl, {
-            followRedirect: true,
-            timeout: { request: 30000 },
-            throwHttpErrors: false,
-            headers: { 'User-Agent': USER_AGENTS[0], Range: 'bytes=0-0' },
+        request.on('response', (response) => {
+            finish({
+                url: response.url || url,
+                ok: response.statusCode >= 200 && response.statusCode < 400,
+                contentType: response.headers['content-type'] || '',
+            });
+            request.destroy();
         });
-        const contentType = probe.headers['content-type'] || '';
-        if (probe.ok && probe.url && (contentType.includes('video/') || /\.mp4|\.m3u8/i.test(probe.url))) {
+        request.on('error', () => finish({ url, ok: false, contentType: '' }));
+        request.on('end', () => finish({ url, ok: false, contentType: '' }));
+    });
+}
+
+async function getStreamUrl(downloadPageUrl) {
+    return cachedRequest(`stream:${downloadPageUrl}`, STREAM_CACHE_TTL, async () => {
+        const resolveStartedAt = Date.now();
+
+        // Fast path: if the download page links to moviespage.xyz, extract ID
+        // and go directly to onestream.today which has <video><source>
+        const fastSource = await resolveOnestreamSource(downloadPageUrl);
+        if (fastSource) {
+            const probe = await probeMediaUrl(fastSource);
+            if (probe.ok && probe.url && (probe.contentType.includes('video/') || /\.mp4|\.m3u8/i.test(probe.url))) {
+                timing(`stream URL ${downloadPageUrl}`, resolveStartedAt);
+                return probe.url;
+            }
+        }
+
+        // Fallback: original chain traversal
+        let current = downloadPageUrl;
+        let mediaUrl = null;
+        const visited = new Set();
+
+        for (let hop = 0; hop < 8; hop++) {
+            if (visited.has(current)) break;
+            visited.add(current);
+
+            if (/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(current) || /(download|open)\.php\?.*stream=1/i.test(current)) {
+                mediaUrl = current;
+                break;
+            }
+
+            const html = await fetchHTML(current, 10000);
+            const $ = cheerio.load(html);
+
+            // Player page: <video><source src="..." type="video/mp4"></video>
+            const source = $('video source[src], source[src]').first().attr('src') || $('video[src]').first().attr('src');
+            if (source) {
+                current = resolveUrl(source, current);
+                continue;
+            }
+
+            // Prefer "Watch Online" / stream links over plain download links
+            const selectors = [
+                'a[href*="onestream.today/stream/page/"]',
+                'a[href*="stream/page/"]',
+                'a[href*="downloadpage.xyz/download/page/"]',
+                'a[href*="moviespage.xyz/download/file/"]',
+            ];
+            let next = null;
+            for (const selector of selectors) {
+                next = $(selector).first().attr('href');
+                if (next) break;
+            }
+            if (!next) break;
+            current = resolveUrl(next, current);
+        }
+
+        mediaUrl = mediaUrl || current;
+
+        // Resolve redirects to the final CDN URL. This waits for headers only.
+        const probe = await probeMediaUrl(mediaUrl);
+        if (probe.ok && probe.url && (probe.contentType.includes('video/') || /\.mp4|\.m3u8/i.test(probe.url))) {
             mediaUrl = probe.url;
         }
-    } catch (err) {
-        // Keep the URL we have; the player may still be able to follow redirects
-    }
 
-    setCache(cacheKey, mediaUrl);
-    return mediaUrl;
+        timing(`stream URL ${downloadPageUrl}`, resolveStartedAt);
+        return mediaUrl;
+    });
 }
 
 async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
     if (depth > maxDepth) return [];
 
-    if (pageUrl.includes('/download/')) {
-        return [{ url: await getStreamUrl(pageUrl), title: 'Stream', quality: 'HD' }];
-    }
-
-    const downloadLinks = await getDownloadLinks(pageUrl);
-    if (downloadLinks.length > 0) {
-        const streams = [];
-        for (const dl of downloadLinks) {
-            streams.push({
-                url: await getStreamUrl(dl.url),
-                title: dl.text.replace(/Moviesda\.?Mobi?\s*/gi, '').trim() || 'Stream',
-                quality: parseQualityFromText(dl.text) || parseQualityFromText(pageUrl) || 'HD'
-            });
+    return cachedRequest(`streams:${pageUrl}`, STREAM_CACHE_TTL, async () => {
+        const traversalStartedAt = Date.now();
+        if (pageUrl.includes('/download/')) {
+            return [{ url: await getStreamUrl(pageUrl), title: 'Stream', quality: 'HD' }];
         }
-        return streams;
-    }
 
-    const folders = await getFolderLinks(pageUrl);
-    const streams = [];
-    for (const folder of folders.slice(0, 8)) {
-        const folderStreams = await traverseFolders(folder.url, depth + 1, maxDepth);
-        streams.push(...folderStreams.map(s => ({
-            ...s,
-            title: `${folder.text} - ${s.title}`
-        })));
-    }
-    return streams;
+        const downloadLinks = await getDownloadLinks(pageUrl);
+        timing(`download links ${pageUrl}`, traversalStartedAt);
+        if (downloadLinks.length > 0) {
+            const groups = await mapLimit(downloadLinks.slice(0, 12), 6, async (dl) => {
+                try {
+                    return {
+                        url: await getStreamUrl(dl.url),
+                        title: dl.text.replace(/Moviesda\.?Mobi?\s*/gi, '').trim() || 'Stream',
+                        quality: parseQualityFromText(dl.text) || parseQualityFromText(pageUrl) || 'HD'
+                    };
+                } catch {
+                    return null;
+                }
+            });
+            return groups.filter(Boolean);
+        }
+
+        // Highest-quality folders first: Stremio shows streams in the order returned.
+        const folders = (await getFolderLinks(pageUrl))
+            .sort((a, b) => qualityScore(parseQualityFromText(b.text) || parseQualityFromText(b.url))
+                - qualityScore(parseQualityFromText(a.text) || parseQualityFromText(a.url)))
+            .slice(0, 8);
+        timing(`folders ${pageUrl}`, traversalStartedAt);
+        const groups = await mapLimit(folders, 8, async (folder) => {
+            try {
+                const folderStreams = await traverseFolders(folder.url, depth + 1, maxDepth);
+                return folderStreams.map(s => ({ ...s, title: `${folder.text} - ${s.title}` }));
+            } catch {
+                return [];
+            }
+        });
+        return groups.flat();
+    });
 }
 
 // ============ STREMIO ADDON ============
@@ -604,8 +695,10 @@ builder.defineMetaHandler(async (args) => {
 });
 
 builder.defineStreamHandler(async (args) => {
+    const startedAt = Date.now();
     const { type, id } = args;
     const domain = await getGlobalDomain();
+    timing('domain', startedAt);
 
     try {
         let movieUrl;
@@ -613,6 +706,7 @@ builder.defineStreamHandler(async (args) => {
             // Cinemeta search result: map its IMDb ID to the matching Moviesda page.
             movieUrl = await findMoviesdaUrl(type, id, domain);
             if (!movieUrl) return { streams: [] };
+            timing('imdb mapping', startedAt);
         } else if (id.startsWith('moviesda:')) {
             movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
         } else {
@@ -620,6 +714,7 @@ builder.defineStreamHandler(async (args) => {
         }
 
         const streams = await traverseFolders(movieUrl);
+        timing('folder traversal', startedAt);
         const unique = [];
         const seen = new Set();
         for (const s of streams) {
