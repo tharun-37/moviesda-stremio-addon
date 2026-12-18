@@ -5,7 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const getRouter = require('stremio-addon-sdk/src/getRouter');
-const { getGlobalDomain, CONFIG_URL } = require('./globalConfig');
+const { getGlobalDomain, getGlobalConfig, CONFIG_URL } = require('./globalConfig');
 
 // ============ CONFIGURATION ============
 const DEFAULT_DOMAIN = 'moviesda37.com';
@@ -239,7 +239,7 @@ function getIndexPath(domain) {
     return path.join(__dirname, `index-${domain.replace(/[^a-z0-9.-]/gi, '_')}-${INDEX_CACHE_VERSION}.json`);
 }
 
-async function getMovieIndex(domain) {
+async function getMovieIndex(domain, latestUrl = '/moviesda-tamil-movies-2026/') {
     const cacheKey = `index:${domain}:${INDEX_CACHE_VERSION}`;
     const cached = cache.get(cacheKey);
     if (cached && Date.now() - cached.time < INDEX_TTL) {
@@ -292,7 +292,7 @@ async function getMovieIndex(domain) {
     // Source 2: yearly archive page — track separately for "Latest" catalogs
     // This page shows movies in the same order as the site's latest section
     const latestPageMovies = [];
-    await buildIndexFromYearlyArchive(latestPageMovies, `https://${domain}/moviesda-tamil-movies-2026/`, domain);
+    await buildIndexFromYearlyArchive(latestPageMovies, `https://${domain}${latestUrl}`, domain);
     // Merge into main list (avoiding duplicates)
     for (const m of latestPageMovies) {
         if (!movies.some(x => x.slug === m.slug)) movies.push(m);
@@ -318,8 +318,8 @@ async function getMovieIndex(domain) {
 }
 
 // Search the local index
-async function searchIndex(query, domain) {
-    const indexData = await getMovieIndex(domain);
+async function searchIndex(query, domain, latestUrl = '/moviesda-tamil-movies-2026/') {
+    const indexData = await getMovieIndex(domain, latestUrl);
     const movies = indexData.movies || indexData; // backward compat
     const q = query.toLowerCase().trim();
     
@@ -406,7 +406,7 @@ async function getCinemetaMeta(type, imdbId) {
     });
 }
 
-async function findMoviesdaUrl(type, rawImdbId, domain) {
+async function findMoviesdaUrl(type, rawImdbId, domain, latestUrl = '/moviesda-tamil-movies-2026/') {
     const imdbId = String(rawImdbId || '').match(/tt\d+/)?.[0];
     if (!imdbId) return null;
 
@@ -414,7 +414,7 @@ async function findMoviesdaUrl(type, rawImdbId, domain) {
         const meta = await getCinemetaMeta(type, imdbId);
         if (!meta) return null;
 
-        const indexData = await getMovieIndex(domain);
+        const indexData = await getMovieIndex(domain, latestUrl);
         const movies = indexData.movies || indexData; // backward compat
         let best = null;
         let bestScore = 0;
@@ -673,14 +673,15 @@ builder.defineCatalogHandler(async (args) => {
     console.log('CATALOG args:', JSON.stringify({ type, id, extra }));
 
     try {
-        const domain = await getGlobalDomain();
-        const indexData = await getMovieIndex(domain);
+        const config = await getGlobalConfig();
+        const domain = config.domain;
+        const indexData = await getMovieIndex(domain, config.latestUrl);
         const allMovies = indexData.movies || indexData; // backward compat
         const latestMovies = indexData.latestMovies || [];
 
         let results;
         if (query && query.length >= 2) {
-            results = await searchIndex(query, domain);
+            results = await searchIndex(query, domain, config.latestUrl);
         } else if (id === 'moviesda-latest') {
             // Latest movies from yearly archive page (same order as site)
             results = [...latestMovies].filter(m => m.type === 'movie');
@@ -753,14 +754,15 @@ builder.defineMetaHandler(async (args) => {
 builder.defineStreamHandler(async (args) => {
     const startedAt = Date.now();
     const { type, id } = args;
-    const domain = await getGlobalDomain();
+    const config = await getGlobalConfig();
+    const domain = config.domain;
     timing('domain', startedAt);
 
     try {
         let movieUrl;
         if (id.startsWith('tt')) {
             // Cinemeta search result: map its IMDb ID to the matching Moviesda page.
-            movieUrl = await findMoviesdaUrl(type, id, domain);
+            movieUrl = await findMoviesdaUrl(type, id, domain, config.latestUrl);
             if (!movieUrl) return { streams: [] };
             timing('imdb mapping', startedAt);
         } else if (id.startsWith('moviesda:')) {

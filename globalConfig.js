@@ -5,7 +5,7 @@ const got = require('got').default;
 // Supported formats:
 //   "moviesda37.com"
 //   { "domain": "moviesda37.com" }
-const DEFAULT_CONFIG_URL = 'https://raw.githubusercontent.com/tharun-37/moviesda-config/main/domain.json';
+const DEFAULT_CONFIG_URL = 'https://raw.githubusercontent.com/tharun-37/moviesda-config/main/config.json';
 const CONFIG_URL = process.env.GLOBAL_CONFIG_URL || DEFAULT_CONFIG_URL;
 const CACHE_MS = 30 * 1000;
 const FAILURE_CACHE_MS = 5 * 60 * 1000;
@@ -35,7 +35,7 @@ const API_URL = toApiUrl(CONFIG_URL);
 const CDN_URL = toCdnUrl(CONFIG_URL);
 const GITHUB_RAW_URL = toGithubRawUrl(CONFIG_URL);
 
-let cachedDomain = null;
+let cachedConfig = null;
 let fetchedAt = 0;
 let etag = null;
 let lastFailureAt = 0;
@@ -52,14 +52,22 @@ function normalizeDomain(value) {
 }
 
 function parseConfigBody(body) {
-    let raw = body;
+    let config = { domain: 'moviesda37.com', latestUrl: '/moviesda-tamil-movies-2026/' };
     try {
         const parsed = JSON.parse(body.replace(/^\uFEFF/, ''));
-        raw = typeof parsed === 'string' ? parsed : (parsed.domain || parsed.moviesdaDomain);
+        if (typeof parsed === 'string') {
+            // Old format: plain text or JSON string with just domain
+            config.domain = normalizeDomain(parsed);
+        } else if (parsed.domain || parsed.moviesdaDomain) {
+            // New format: { domain, latestYear, latestUrl } or old: { domain }
+            config.domain = normalizeDomain(parsed.domain || parsed.moviesdaDomain);
+            config.latestUrl = parsed.latestUrl || config.latestUrl;
+        }
     } catch {
         // plain text config, e.g. moviesda37.com
+        config.domain = normalizeDomain(body);
     }
-    return normalizeDomain(raw);
+    return config;
 }
 
 async function fetchViaApi() {
@@ -128,31 +136,40 @@ async function fetchConfigBody() {
     throw new Error(errors.join(' | '));
 }
 
-async function getGlobalDomain(force = false) {
+async function getGlobalConfig(force = false) {
     const ttl = lastFailureAt ? FAILURE_CACHE_MS : CACHE_MS;
-    if (!force && cachedDomain && Date.now() - fetchedAt < ttl) {
-        return cachedDomain;
+    if (!force && cachedConfig && Date.now() - fetchedAt < ttl) {
+        return cachedConfig;
     }
 
     try {
         const body = await fetchConfigBody();
-        const domain = parseConfigBody(body);
-        if (domain) {
-            cachedDomain = domain;
+        const config = parseConfigBody(body);
+        if (config.domain) {
+            cachedConfig = config;
             fetchedAt = Date.now();
             lastFailureAt = 0;
-            return domain;
+            return config;
         }
         throw new Error('config contained no valid domain');
     } catch (err) {
         const shouldLog = !lastFailureAt || Date.now() - lastFailureAt >= FAILURE_CACHE_MS;
-        if (shouldLog) console.error(`Could not fetch global domain: ${err.message}`);
+        if (shouldLog) console.error(`Could not fetch global config: ${err.message}`);
         lastFailureAt = Date.now();
         fetchedAt = Date.now();
     }
 
     // Last known value keeps existing users working if GitHub is briefly down.
-    return cachedDomain || normalizeDomain(process.env.MOVIESDA_DOMAIN) || 'moviesda37.com';
+    return cachedConfig || { 
+        domain: normalizeDomain(process.env.MOVIESDA_DOMAIN) || 'moviesda37.com',
+        latestUrl: '/moviesda-tamil-movies-2026/'
+    };
 }
 
-module.exports = { getGlobalDomain, CONFIG_URL };
+// Backward compatibility alias
+async function getGlobalDomain(force = false) {
+    const config = await getGlobalConfig(force);
+    return config.domain;
+}
+
+module.exports = { getGlobalDomain, getGlobalConfig, CONFIG_URL };
