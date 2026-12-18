@@ -15,6 +15,7 @@ const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
 const cache = new Map();
 const CACHE_TTL = 1000 * 60 * 30; // 30 minutes
 const INDEX_TTL = 1000 * 60 * 60 * 6; // 6 hours for movie index
+const INDEX_CACHE_VERSION = 'v2'; // bump to invalidate old cached index files
 
 // ============ UTILITIES ============
 function getCache(key, ttl = CACHE_TTL) {
@@ -218,11 +219,11 @@ async function buildIndexFromListPage(movies, pageUrl, domain) {
 }
 
 function getIndexPath(domain) {
-    return path.join(__dirname, `index-${domain.replace(/[^a-z0-9.-]/gi, '_')}.json`);
+    return path.join(__dirname, `index-${domain.replace(/[^a-z0-9.-]/gi, '_')}-${INDEX_CACHE_VERSION}.json`);
 }
 
 async function getMovieIndex(domain) {
-    const cacheKey = `index:${domain}`;
+    const cacheKey = `index:${domain}:${INDEX_CACHE_VERSION}`;
     const cached = cache.get(cacheKey);
     if (cached && Date.now() - cached.time < INDEX_TTL) {
         return cached.data;
