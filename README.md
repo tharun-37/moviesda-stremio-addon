@@ -42,7 +42,11 @@ Environment variables:
 
 ## Deploy on Render
 
-The repo includes `render.yaml`. In Render, choose **New → Blueprint** and point it at this repository. It creates a free Node web service with `/health` checks and the correct `GLOBAL_CONFIG_URL`.
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/tharun-37/moviesda-stremio-addon)
+
+The repo includes `render.yaml`. Click the button (or in Render choose **New → Blueprint** and point it at this repository). It creates a free Node web service with `/health` checks and the correct `GLOBAL_CONFIG_URL`.
+
+You'll need to be signed into Render. Once it is live, give users the `onrender.com` URL shown on the service page; after a custom domain is added in Render, update the links at the top of this README.
 
 ## How search and streams work
 
