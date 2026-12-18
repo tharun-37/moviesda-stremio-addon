@@ -1,6 +1,6 @@
 {
   "name": "moviesda-addon",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Stremio addon that attaches direct Moviesda streams to Cinemeta movie and series results",
   "main": "index.js",
   "scripts": {
