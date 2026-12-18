@@ -219,19 +219,44 @@ async function buildIndexFromListPage(movies, pageUrl, domain) {
     }
 }
 
-async function buildIndexFromYearlyArchive(movies, pageUrl, domain) {
-    try {
-        const html = await fetchHTML(pageUrl);
-        const $ = cheerio.load(html);
-        // Yearly archive: <a href="/slug/" class="movie-item"> containing <img src="..." class="movie-poster">
-        $('a.movie-item[href*="-movie/"], a.movie-item[href*="-web-series/"]').each((i, el) => {
-            const $el = $(el);
-            const href = $el.attr('href');
-            const poster = $el.find('img.movie-poster').attr('src') || '';
-            if (href) addMovieToList(movies, resolveUrl(href, pageUrl), domain, poster);
-        });
-    } catch (err) {
-        console.error(`Failed to fetch ${pageUrl}: ${err.message}`);
+async function buildIndexFromYearlyArchive(movies, pageUrl, domain, maxPages = 5) {
+    let currentPage = 1;
+    let totalPages = 1;
+    
+    while (currentPage <= totalPages && currentPage <= maxPages) {
+        const url = currentPage === 1 ? pageUrl : `${pageUrl}?page=${currentPage}`;
+        
+        try {
+            const html = await fetchHTML(url);
+            const $ = cheerio.load(html);
+            
+            // Yearly archive: <a href="/slug/" class="movie-item"> containing <img src="..." class="movie-poster">
+            $('a.movie-item[href*="-movie/"], a.movie-item[href*="-web-series/"]').each((i, el) => {
+                const $el = $(el);
+                const href = $el.attr('href');
+                const poster = $el.find('img.movie-poster').attr('src') || '';
+                if (href) addMovieToList(movies, resolveUrl(href, url), domain, poster);
+            });
+            
+            // Check for pagination on first page
+            if (currentPage === 1) {
+                const paginationLinks = $('.pagination a[href*="?page="]');
+                if (paginationLinks.length > 0) {
+                    // Get the highest page number from pagination
+                    const pages = paginationLinks.map((i, el) => {
+                        const href = $(el).attr('href') || '';
+                        const match = href.match(/\?page=(\d+)/);
+                        return match ? parseInt(match[1]) : 1;
+                    }).get();
+                    totalPages = Math.max(...pages);
+                }
+            }
+            
+            currentPage++;
+        } catch (err) {
+            console.error(`Failed to fetch ${url}: ${err.message}`);
+            break;
+        }
     }
 }
 
