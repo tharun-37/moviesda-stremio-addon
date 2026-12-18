@@ -774,8 +774,8 @@ const builder = new addonBuilder({
         { type: 'series', id: 'moviesda-latest-series', name: 'Moviesda Latest Series', extra: [] },
         { type: 'movie', id: 'moviesda-search', name: 'Moviesda Search', extra: [{ name: 'search', isRequired: true }] },
         { type: 'series', id: 'moviesda-series-search', name: 'Moviesda Series Search', extra: [{ name: 'search', isRequired: true }] },
-        { type: 'movie', id: 'dubbed-latest', name: 'Dubbed Movies', extra: [] },
-        { type: 'series', id: 'dubbed-latest-series', name: 'Dubbed Series', extra: [] }
+        { type: 'movie', id: 'dubbed-latest', name: 'IsaiDub Movies', extra: [] },
+        { type: 'series', id: 'dubbed-latest-series', name: 'IsaiDub Series', extra: [] }
     ],
     resources: [
         { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:'] },
