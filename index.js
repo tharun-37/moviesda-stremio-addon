@@ -5,8 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const getRouter = require('stremio-addon-sdk/src/getRouter');
-const landingTemplate = require('stremio-addon-sdk/src/landingTemplate');
-const { resolveDomain, getGlobalDomain, CONFIG_URL } = require('./globalConfig');
+const { getGlobalDomain, CONFIG_URL } = require('./globalConfig');
 
 // ============ CONFIGURATION ============
 const DEFAULT_DOMAIN = 'moviesda37.com';
@@ -36,13 +35,6 @@ function extractDomain(url) {
     } catch {
         return null;
     }
-}
-
-function getDomainFromConfig(config) {
-    if (config && config.domain) {
-        return config.domain.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-    }
-    return DEFAULT_DOMAIN;
 }
 
 // Movie IDs saved in Stremio contain the domain that was current when they were
@@ -434,7 +426,7 @@ const builder = new addonBuilder({
     id: 'org.stremio.moviesda',
     name: 'Moviesda Tamil Movies',
     version: '2.0.0',
-    description: 'Stream Tamil movies from Moviesda. Search powered by site sitemap. Domain configurable.',
+    description: 'Stream Tamil movies from Moviesda. Search powered by the site sitemap. One shared domain for all users.',
     catalogs: [
         { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [] },
         { type: 'series', id: 'moviesda-latest-series', name: 'Moviesda Latest Series', extra: [] },
@@ -443,24 +435,15 @@ const builder = new addonBuilder({
     ],
     resources: ['stream', 'meta', 'catalog'],
     types: ['movie', 'series'],
-    idPrefixes: ['moviesda:'],
-    behaviorHints: { configurable: true },
-    config: [{
-        type: 'text',
-        key: 'domain',
-        title: 'Moviesda Domain',
-        description: 'Current domain (e.g., moviesda37.com)',
-        default: DEFAULT_DOMAIN,
-        required: true
-    }]
+    idPrefixes: ['moviesda:']
 });
 
 builder.defineCatalogHandler(async (args) => {
-    const { type, extra, config } = args;
+    const { type, extra } = args;
     const query = extra && extra.search;
 
     try {
-        const domain = await resolveDomain(config);
+        const domain = await getGlobalDomain();
         const index = await getMovieIndex(domain);
         const results = query && query.length >= 2
             ? await searchIndex(query, domain)
@@ -485,8 +468,8 @@ builder.defineCatalogHandler(async (args) => {
 });
 
 builder.defineMetaHandler(async (args) => {
-    const { type, id, config } = args;
-    const domain = await resolveDomain(config);
+    const { type, id } = args;
+    const domain = await getGlobalDomain();
     const movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
 
     try {
@@ -526,8 +509,8 @@ builder.defineMetaHandler(async (args) => {
 });
 
 builder.defineStreamHandler(async (args) => {
-    const { id, config } = args;
-    const domain = await resolveDomain(config);
+    const { id } = args;
+    const domain = await getGlobalDomain();
     const movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
 
     try {
@@ -553,7 +536,7 @@ builder.defineStreamHandler(async (args) => {
     }
 });
 
-module.exports = { getMovieIndex, searchIndex, traverseFolders, getDomainFromConfig, rewriteMovieUrl };
+module.exports = { getMovieIndex, searchIndex, traverseFolders, rewriteMovieUrl };
 
 // ============ WEB SERVER / INSTALL PAGE ============
 function landingPage(host, manifestUrl, domain) {
@@ -579,7 +562,6 @@ function landingPage(host, manifestUrl, domain) {
   a.btn { display:block; width:100%; padding:15px; margin:10px 0; border-radius:10px;
           text-decoration:none; font-weight:700; font-size:16px; }
   .primary { background:#8a5aab; color:#fff; }
-  .secondary { background:#252b38; color:#dfe5ef; }
   .manifest { margin-top:22px; font-size:12px; color:#788298; word-break:break-all; }
   .manifest code { color:#a9b6cf; }
 </style>
@@ -588,9 +570,9 @@ function landingPage(host, manifestUrl, domain) {
 <div class="card">
   <h1>🎬 Moviesda for Stremio</h1>
   <p class="sub">Tamil movies &amp; web series · highest quality first</p>
-  <div class="domain">Current site domain: <b>${domain}</b></div>
+  <div class="domain">Shared site domain: <b>${domain}</b></div>
   <a class="btn primary" href="${installUrl}">Install in Stremio</a>
-  <a class="btn secondary" href="/configure">Install with a custom domain</a>
+  <p class="sub" style="margin-top:14px">One shared install link for everyone. The domain is updated globally by the addon owner.</p>
   <p class="manifest">Direct addon URL:<br><code>${manifestUrl}</code></p>
 </div>
 </body>
@@ -615,14 +597,8 @@ if (require.main === module) {
         }
     });
 
-    app.get('/configure', async (req, res) => {
-        const domain = await getGlobalDomain();
-        const html = landingTemplate(addonInterface.manifest)
-            .replace(`value="${DEFAULT_DOMAIN}"`, `value="${domain}"`)
-            .replace('</body>', '<p style="text-align:center;opacity:.7;font-size:1.4vh"><a href="/">← Back to install page</a></p></body>');
-        res.setHeader('content-type', 'text/html; charset=utf-8');
-        res.end(html);
-    });
+    // Old custom-domain links now lead everyone back to the one shared page.
+    app.get('/configure', (req, res) => res.redirect('/'));
 
     app.get('/health', async (req, res) => {
         res.json({ ok: true, domain: await getGlobalDomain(), configUrl: CONFIG_URL });

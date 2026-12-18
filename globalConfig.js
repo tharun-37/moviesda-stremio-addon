@@ -97,9 +97,4 @@ async function getGlobalDomain(force = false) {
     return cachedDomain || normalizeDomain(process.env.MOVIESDA_DOMAIN) || 'moviesda37.com';
 }
 
-async function resolveDomain(config) {
-    const userDomain = normalizeDomain(config && config.domain);
-    return userDomain || getGlobalDomain();
-}
-
-module.exports = { getGlobalDomain, resolveDomain, CONFIG_URL };
+module.exports = { getGlobalDomain, CONFIG_URL };

@@ -1,14 +1,13 @@
 # Moviesda Stremio Addon
 
-Stream Tamil movies and web series from Moviesda in Stremio. Everyone using the hosted addon follows one owner-controlled domain, while individual users can still override it if they want.
+Stream Tamil movies and web series from Moviesda in Stremio. Everyone uses one shared install URL and one owner-controlled domain. There is no per-user domain configuration.
 
 ## Hosted install
 
-- **Install page:** <https://moviesda-stremio-addon.onrender.com/>
-- **Manifest (direct):** <https://moviesda-stremio-addon.onrender.com/manifest.json>
-- **Custom-domain form:** <https://moviesda-stremio-addon.onrender.com/configure>
+- **One shared install page:** <https://moviesda-stremio-addon.onrender.com/>
+- **Direct manifest:** <https://moviesda-stremio-addon.onrender.com/manifest.json>
 
-The install page shows the domain currently in use and has a one-click "Install in Stremio" button.
+The install page shows the domain currently in use and has a single "Install in Stremio" button for all users.
 
 ## Change the domain for everyone
 
@@ -20,7 +19,7 @@ Edit [`domain.json`](https://github.com/tharun-37/moviesda-config/blob/main/doma
 
 Every addon instance re-reads that file every 30 seconds. Existing Stremio movie IDs are rewritten to the new domain automatically, so users do not need to reinstall.
 
-Users who entered their own domain in `/configure` keep their override.
+There is no per-user override. `/configure` redirects back to the shared install page so everyone gets the same addon URL.
 
 ## Run locally
 
