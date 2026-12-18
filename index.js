@@ -240,6 +240,7 @@ async function getMovieIndex(domain) {
 
     console.log(`Building movie index for ${domain}...`);
     const movies = [];
+    const latestMovies = []; // dedicated array from latest-updates page only
     
     // Source 1: sitemap.xml (older movies) - retry in case of throttling
     try {
@@ -256,9 +257,15 @@ async function getMovieIndex(domain) {
         console.error(`  sitemap failed: ${err.message}`);
     }
     
-    // Source 2: latest updates page
-    await buildIndexFromListPage(movies, `https://${domain}/tamil-latest-updates/`, domain);
-    console.log(`  + latest: ${movies.length} movies`);
+    // Source 2: latest updates page — track separately for "Latest" catalogs
+    const latestPageMovies = [];
+    await buildIndexFromListPage(latestPageMovies, `https://${domain}/tamil-latest-updates/`, domain);
+    // Merge into main list (avoiding duplicates)
+    for (const m of latestPageMovies) {
+        if (!movies.some(x => x.slug === m.slug)) movies.push(m);
+    }
+    latestMovies.push(...latestPageMovies);
+    console.log(`  + latest: ${latestPageMovies.length} movies`);
     
     // Source 3: A-Z listing pages (first page of each letter - newest movies)
     const letters = 'abcdefghijklmnopqrstuvwxyz'.split('');
@@ -267,18 +274,20 @@ async function getMovieIndex(domain) {
     }
     console.log(`  + A-Z: ${movies.length} movies total`);
     
-    cache.set(cacheKey, { data: movies, time: Date.now() });
+    const result = { movies, latestMovies };
+    cache.set(cacheKey, { data: result, time: Date.now() });
     try {
-        fs.writeFileSync(getIndexPath(domain), JSON.stringify({ time: Date.now(), movies }));
+        fs.writeFileSync(getIndexPath(domain), JSON.stringify({ time: Date.now(), movies: result }));
     } catch (err) {
         console.error(`  index cache write failed: ${err.message}`);
     }
-    return movies;
+    return result;
 }
 
 // Search the local index
 async function searchIndex(query, domain) {
-    const movies = await getMovieIndex(domain);
+    const indexData = await getMovieIndex(domain);
+    const movies = indexData.movies || indexData; // backward compat
     const q = query.toLowerCase().trim();
     
     // Simple fuzzy matching
@@ -372,7 +381,8 @@ async function findMoviesdaUrl(type, rawImdbId, domain) {
         const meta = await getCinemetaMeta(type, imdbId);
         if (!meta) return null;
 
-        const movies = await getMovieIndex(domain);
+        const indexData = await getMovieIndex(domain);
+        const movies = indexData.movies || indexData; // backward compat
         let best = null;
         let bestScore = 0;
         for (const movie of movies) {
@@ -625,15 +635,27 @@ const builder = new addonBuilder({
 });
 
 builder.defineCatalogHandler(async (args) => {
-    const { type, extra } = args;
+    const { type, id, extra } = args;
     const query = extra && extra.search;
 
     try {
         const domain = await getGlobalDomain();
-        const index = await getMovieIndex(domain);
-        const results = query && query.length >= 2
-            ? await searchIndex(query, domain)
-            : index.slice().reverse(); // newest additions first
+        const indexData = await getMovieIndex(domain);
+        const allMovies = indexData.movies || indexData; // backward compat
+        const latestMovies = indexData.latestMovies || [];
+
+        let results;
+        if (query && query.length >= 2) {
+            results = await searchIndex(query, domain);
+        } else if (id === 'moviesda-latest') {
+            // Latest movies from dedicated latest-updates page (newest first)
+            results = [...latestMovies].filter(m => m.type === 'movie').reverse();
+        } else if (id === 'moviesda-latest-series') {
+            results = [...latestMovies].filter(m => m.type === 'series').reverse();
+        } else {
+            // Fallback: all movies reversed (newest additions last in combined index)
+            results = [...allMovies].reverse();
+        }
 
         return {
             metas: results
