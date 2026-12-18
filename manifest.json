@@ -1,0 +1,71 @@
+﻿{
+    "id":  "org.stremio.moviesda",
+    "name":  "Moviesda Tamil Movies",
+    "version":  "2.0.0",
+    "description":  "Stream Tamil movies from Moviesda. Search powered by site sitemap. Domain configurable.",
+    "catalogs":  [
+                     {
+                         "type":  "movie",
+                         "id":  "moviesda-latest",
+                         "name":  "Moviesda Latest Movies",
+                         "extra":  [
+
+                                   ]
+                     },
+                     {
+                         "type":  "series",
+                         "id":  "moviesda-latest-series",
+                         "name":  "Moviesda Latest Series",
+                         "extra":  [
+
+                                   ]
+                     },
+                     {
+                         "type":  "movie",
+                         "id":  "moviesda-search",
+                         "name":  "Moviesda Search",
+                         "extra":  [
+                                       {
+                                           "name":  "search",
+                                           "isRequired":  true
+                                       }
+                                   ]
+                     },
+                     {
+                         "type":  "series",
+                         "id":  "moviesda-series-search",
+                         "name":  "Moviesda Series Search",
+                         "extra":  [
+                                       {
+                                           "name":  "search",
+                                           "isRequired":  true
+                                       }
+                                   ]
+                     }
+                 ],
+    "resources":  [
+                      "stream",
+                      "meta",
+                      "catalog"
+                  ],
+    "types":  [
+                  "movie",
+                  "series"
+              ],
+    "idPrefixes":  [
+                       "moviesda:"
+                   ],
+    "behaviorHints":  {
+                          "configurable":  true
+                      },
+    "config":  [
+                   {
+                       "type":  "text",
+                       "key":  "domain",
+                       "title":  "Moviesda Domain",
+                       "description":  "Current domain (e.g., moviesda37.com)",
+                       "default":  "moviesda37.com",
+                       "required":  true
+                   }
+               ]
+}

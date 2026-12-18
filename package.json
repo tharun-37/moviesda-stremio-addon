@@ -1,0 +1,25 @@
+{
+  "name": "moviesda-addon",
+  "version": "2.0.0",
+  "description": "Stremio addon for Moviesda Tamil movies with configurable domain, local sitemap search, and direct MP4 streams",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node index.js"
+  },
+  "keywords": [
+    "stremio",
+    "addon",
+    "moviesda",
+    "tamil",
+    "movies"
+  ],
+  "author": "",
+  "license": "MIT",
+  "type": "commonjs",
+  "dependencies": {
+    "cheerio": "^1.2.0",
+    "got": "^14.6.6",
+    "stremio-addon-sdk": "^1.6.10"
+  }
+}

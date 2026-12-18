@@ -1,0 +1,638 @@
+const { addonBuilder } = require('stremio-addon-sdk');
+const got = require('got').default;
+const cheerio = require('cheerio');
+const fs = require('fs');
+const path = require('path');
+const express = require('express');
+const getRouter = require('stremio-addon-sdk/src/getRouter');
+const landingTemplate = require('stremio-addon-sdk/src/landingTemplate');
+const { resolveDomain, getGlobalDomain, CONFIG_URL } = require('./globalConfig');
+
+// ============ CONFIGURATION ============
+const DEFAULT_DOMAIN = 'moviesda37.com';
+
+// In-memory cache
+const cache = new Map();
+const CACHE_TTL = 1000 * 60 * 30; // 30 minutes
+const INDEX_TTL = 1000 * 60 * 60 * 6; // 6 hours for movie index
+
+// ============ UTILITIES ============
+function getCache(key, ttl = CACHE_TTL) {
+    const entry = cache.get(key);
+    if (entry && Date.now() - entry.time < ttl) {
+        return entry.data;
+    }
+    cache.delete(key);
+    return null;
+}
+
+function setCache(key, data) {
+    cache.set(key, { data, time: Date.now() });
+}
+
+function extractDomain(url) {
+    try {
+        return new URL(url).hostname.replace('www.', '');
+    } catch {
+        return null;
+    }
+}
+
+function getDomainFromConfig(config) {
+    if (config && config.domain) {
+        return config.domain.replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+    }
+    return DEFAULT_DOMAIN;
+}
+
+// Movie IDs saved in Stremio contain the domain that was current when they were
+// added. When the owner changes the global domain, rewrite those old IDs so
+// existing users keep working without reinstalling.
+function rewriteMovieUrl(rawUrl, targetDomain) {
+    try {
+        const url = new URL(rawUrl);
+        if (/moviesda/i.test(url.hostname) && url.hostname !== targetDomain) {
+            url.hostname = targetDomain;
+            return url.href;
+        }
+    } catch { /* not a full URL - leave it alone */ }
+    return rawUrl;
+}
+
+function resolveUrl(href, baseUrl) {
+    if (href.startsWith('http')) return href;
+    if (href.startsWith('/')) {
+        const domain = extractDomain(baseUrl) || DEFAULT_DOMAIN;
+        return `https://${domain}${href}`;
+    }
+    return new URL(href, baseUrl).href;
+}
+
+function parseQualityFromText(text) {
+    const match = text.match(/(\d{3,4}p)/i);
+    if (match) return match[1].toLowerCase();
+    if (text.toLowerCase().includes('original')) return 'original';
+    if (text.toLowerCase().includes('hd')) return 'hd';
+    return null;
+}
+
+function qualityScore(quality) {
+    if (!quality) return 0;
+    const q = quality.toLowerCase();
+    if (q.includes('2160') || q.includes('4k')) return 5;
+    if (q.includes('1080')) return 4;
+    if (q.includes('720')) return 3;
+    if (q.includes('480')) return 2;
+    if (q.includes('360')) return 1;
+    if (q.includes('original')) return 4;
+    return 0;
+}
+
+function mapQuality(quality) {
+    if (!quality) return 'HD';
+    const q = quality.toLowerCase();
+    if (q.includes('2160') || q.includes('4k')) return '4K';
+    if (q.includes('1080')) return '1080p';
+    if (q.includes('720')) return '720p';
+    if (q.includes('480')) return '480p';
+    if (q.includes('360')) return '360p';
+    if (q.includes('original')) return '1080p';
+    return 'HD';
+}
+
+// Parse title and year from URL slug
+function parseSlug(slug) {
+    // e.g., "anakapalli-2026-tamil-movie" or "bigg-boss-2026-tamil-web-series"
+    let cleaned = slug.replace(/\/$/, '');
+    
+    // Extract year
+    const yearMatch = cleaned.match(/-(\d{4})(?:-|$)/);
+    const year = yearMatch ? yearMatch[1] : null;
+    
+    // Remove type suffixes
+    cleaned = cleaned
+        .replace(/-tamil-web-series.*$/i, '')
+        .replace(/-tamil-movie.*$/i, '')
+        .replace(/-web-series.*$/i, '')
+        .replace(/-movie.*$/i, '')
+        .replace(/-original.*$/i, '')
+        .replace(new RegExp(`-${year}.*$`), '')
+        .replace(/-/g, ' ');
+    
+    // Capitalize words
+    const title = cleaned.replace(/\b\w/g, l => l.toUpperCase()).trim();
+    
+    return { title, year };
+}
+
+// ============ FETCH ============
+const USER_AGENTS = [
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+];
+
+async function fetchHTML(url) {
+    const ua = USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)];
+    const response = await got(url, {
+        headers: {
+            'User-Agent': ua,
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+        },
+        timeout: { request: 30000 },
+        followRedirect: true,
+        retry: { limit: 2, statusCodes: [500, 502, 503, 504] },
+    });
+    return response.body;
+}
+
+// ============ MOVIE INDEX (from sitemap + A-Z listings + latest) ============
+function addMovieToList(movies, url, domain) {
+    if (!url.includes(domain)) return false;
+    
+    const slug = url.replace(`https://${domain}/`, '').replace(/\/$/, '');
+    // Only movie/web-series pages
+    if (!slug.includes('-tamil-movie') && !slug.includes('-web-series') && !slug.includes('-tamil-web-series')) return false;
+    if (slug.includes('latest-updates') || slug.includes('tamil-movies/')) return false;
+    
+    const { title, year } = parseSlug(slug);
+    if (!title || title.length < 2) return false;
+    
+    // Avoid duplicates
+    if (movies.some(m => m.slug === slug.toLowerCase())) return false;
+    
+    movies.push({
+        id: `moviesda:${url}`,
+        type: slug.includes('web-series') ? 'series' : 'movie',
+        name: title,
+        releaseInfo: year,
+        url: url,
+        slug: slug.toLowerCase(),
+        titleLower: title.toLowerCase(),
+    });
+    return true;
+}
+
+async function buildIndexFromListPage(movies, pageUrl, domain) {
+    try {
+        const html = await fetchHTML(pageUrl);
+        const $ = cheerio.load(html);
+        // Latest updates: <a class="green" href="/slug/">
+        // A-Z pages: <div class="f"><a href="/slug/">
+        $('.f a[href*="-movie/"], .f a[href*="-web-series/"], a.green[href*="-movie/"], a.green[href*="-web-series/"]').each((i, el) => {
+            const href = $(el).attr('href');
+            if (href) addMovieToList(movies, resolveUrl(href, pageUrl), domain);
+        });
+    } catch (err) {
+        console.error(`Failed to fetch ${pageUrl}: ${err.message}`);
+    }
+}
+
+function getIndexPath(domain) {
+    return path.join(__dirname, `index-${domain.replace(/[^a-z0-9.-]/gi, '_')}.json`);
+}
+
+async function getMovieIndex(domain) {
+    const cacheKey = `index:${domain}`;
+    const cached = cache.get(cacheKey);
+    if (cached && Date.now() - cached.time < INDEX_TTL) {
+        return cached.data;
+    }
+
+    // Persisted index: survives restarts and avoids rebuilding on every launch
+    try {
+        const saved = JSON.parse(fs.readFileSync(getIndexPath(domain), 'utf8'));
+        if (saved.movies && saved.movies.length > 100 && Date.now() - saved.time < INDEX_TTL) {
+            cache.set(cacheKey, { data: saved.movies, time: saved.time });
+            console.log(`Loaded ${saved.movies.length} movies from cached index`);
+            return saved.movies;
+        }
+    } catch { /* no cache yet */ }
+
+    console.log(`Building movie index for ${domain}...`);
+    const movies = [];
+    
+    // Source 1: sitemap.xml (older movies) - retry in case of throttling
+    try {
+        for (let attempt = 0; attempt < 3 && movies.length < 100; attempt++) {
+            if (attempt > 0) await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
+            const xml = attempt === 0
+                ? await fetchHTML(`https://${domain}/sitemap.xml`)
+                : await got(`https://${domain}/sitemap.xml`, { timeout: { request: 30000 } }).then(r => r.body);
+            const $xml = cheerio.load(xml, { xmlMode: true });
+            $xml('url > loc').each((i, el) => { addMovieToList(movies, $xml(el).text().trim(), domain); });
+        }
+        console.log(`  sitemap: ${movies.length} movies`);
+    } catch (err) {
+        console.error(`  sitemap failed: ${err.message}`);
+    }
+    
+    // Source 2: latest updates page
+    await buildIndexFromListPage(movies, `https://${domain}/tamil-latest-updates/`, domain);
+    console.log(`  + latest: ${movies.length} movies`);
+    
+    // Source 3: A-Z listing pages (first page of each letter - newest movies)
+    const letters = 'abcdefghijklmnopqrstuvwxyz'.split('');
+    for (const letter of letters) {
+        await buildIndexFromListPage(movies, `https://${domain}/tamil-movies/${letter}/`, domain);
+    }
+    console.log(`  + A-Z: ${movies.length} movies total`);
+    
+    cache.set(cacheKey, { data: movies, time: Date.now() });
+    try {
+        fs.writeFileSync(getIndexPath(domain), JSON.stringify({ time: Date.now(), movies }));
+    } catch (err) {
+        console.error(`  index cache write failed: ${err.message}`);
+    }
+    return movies;
+}
+
+// Search the local index
+async function searchIndex(query, domain) {
+    const movies = await getMovieIndex(domain);
+    const q = query.toLowerCase().trim();
+    
+    // Simple fuzzy matching
+    const results = movies
+        .map(m => {
+            let score = 0;
+            const nameLower = m.titleLower;
+            
+            if (nameLower === q) score = 100;
+            else if (nameLower.startsWith(q)) score = 80;
+            else if (nameLower.includes(q)) score = 60;
+            else if (m.slug.includes(q.replace(/\s+/g, '-'))) score = 50;
+            else {
+                // Word-based matching
+                const queryWords = q.split(/\s+/).filter(w => w.length > 2);
+                const nameWords = nameLower.split(/\s+/);
+                const matches = queryWords.filter(w => nameWords.some(nw => nw.startsWith(w))).length;
+                if (matches > 0) score = (matches / queryWords.length) * 40;
+            }
+            
+            return { ...m, score };
+        })
+        .filter(m => m.score > 0)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 30);
+    
+    return results;
+}
+
+// ============ FOLDER TRAVERSAL FOR STREAMS ============
+async function getFolderLinks(pageUrl) {
+    const cacheKey = `folders:${pageUrl}`;
+    const cached = getCache(cacheKey);
+    if (cached) return cached;
+
+    const html = await fetchHTML(pageUrl);
+    const $ = cheerio.load(html);
+
+    const links = [];
+    $('.f a, a[href*="-movie/"], a[href*="-web-series/"]').each((i, el) => {
+        const $el = $(el);
+        const href = $el.attr('href');
+        const text = $el.text().trim();
+        if (href && text && !text.toLowerCase().includes('a-z') && !text.toLowerCase().includes('category')) {
+            links.push({ text, url: resolveUrl(href, pageUrl) });
+        }
+    });
+
+    setCache(cacheKey, links);
+    return links;
+}
+
+async function getDownloadLinks(pageUrl) {
+    const cacheKey = `downloads:${pageUrl}`;
+    const cached = getCache(cacheKey);
+    if (cached) return cached;
+
+    const html = await fetchHTML(pageUrl);
+    const $ = cheerio.load(html);
+
+    const links = [];
+    $('.folder a.coral, .dlink a, a[href*="/download/"]').each((i, el) => {
+        const $el = $(el);
+        const href = $el.attr('href');
+        const text = $el.text().trim();
+        if (href && (href.includes('/download/') || href.includes('moviespage'))) {
+            links.push({ text: text || 'Download', url: resolveUrl(href, pageUrl) });
+        }
+    });
+
+    setCache(cacheKey, links);
+    return links;
+}
+
+// Follow the site's link chain to an actual playable media URL:
+// moviesda download page -> download.moviespage.xyz -> movies.downloadpage.xyz
+// -> play.onestream.today -> <video><source src=...> -> direct MP4
+const STREAM_CACHE_TTL = 1000 * 60 * 2;
+
+async function getStreamUrl(downloadPageUrl) {
+    const cacheKey = `stream:${downloadPageUrl}`;
+    const cached = getCache(cacheKey, STREAM_CACHE_TTL);
+    if (cached) return cached;
+
+    let current = downloadPageUrl;
+    let mediaUrl = null;
+    const visited = new Set();
+
+    for (let hop = 0; hop < 8; hop++) {
+        if (visited.has(current)) break;
+        visited.add(current);
+
+        if (/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(current) || /(download|open)\.php\?.*stream=1/i.test(current)) {
+            mediaUrl = current;
+            break;
+        }
+
+        const html = await fetchHTML(current);
+        const $ = cheerio.load(html);
+
+        // Player page: <video><source src="..." type="video/mp4"></video>
+        const source = $('video source[src], source[src]').first().attr('src') || $('video[src]').first().attr('src');
+        if (source) {
+            current = resolveUrl(source, current);
+            continue;
+        }
+
+        // Prefer "Watch Online" / stream links over plain download links
+        const selectors = [
+            'a[href*="onestream.today/stream/page/"]',
+            'a[href*="stream/page/"]',
+            'a[href*="downloadpage.xyz/download/page/"]',
+            'a[href*="moviespage.xyz/download/file/"]',
+        ];
+        let next = null;
+        for (const selector of selectors) {
+            next = $(selector).first().attr('href');
+            if (next) break;
+        }
+        if (!next) break;
+        current = resolveUrl(next, current);
+    }
+
+    mediaUrl = mediaUrl || current;
+
+    // Resolve redirects to the final media file without downloading it.
+    // Use a 1-byte Range GET: some CDNs answer HEAD with 403 but allow ranged GETs.
+    try {
+        const probe = await got(mediaUrl, {
+            followRedirect: true,
+            timeout: { request: 30000 },
+            throwHttpErrors: false,
+            headers: { 'User-Agent': USER_AGENTS[0], Range: 'bytes=0-0' },
+        });
+        const contentType = probe.headers['content-type'] || '';
+        if (probe.ok && probe.url && (contentType.includes('video/') || /\.mp4|\.m3u8/i.test(probe.url))) {
+            mediaUrl = probe.url;
+        }
+    } catch (err) {
+        // Keep the URL we have; the player may still be able to follow redirects
+    }
+
+    setCache(cacheKey, mediaUrl);
+    return mediaUrl;
+}
+
+async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
+    if (depth > maxDepth) return [];
+
+    if (pageUrl.includes('/download/')) {
+        return [{ url: await getStreamUrl(pageUrl), title: 'Stream', quality: 'HD' }];
+    }
+
+    const downloadLinks = await getDownloadLinks(pageUrl);
+    if (downloadLinks.length > 0) {
+        const streams = [];
+        for (const dl of downloadLinks) {
+            streams.push({
+                url: await getStreamUrl(dl.url),
+                title: dl.text.replace(/Moviesda\.?Mobi?\s*/gi, '').trim() || 'Stream',
+                quality: parseQualityFromText(dl.text) || parseQualityFromText(pageUrl) || 'HD'
+            });
+        }
+        return streams;
+    }
+
+    const folders = await getFolderLinks(pageUrl);
+    const streams = [];
+    for (const folder of folders.slice(0, 8)) {
+        const folderStreams = await traverseFolders(folder.url, depth + 1, maxDepth);
+        streams.push(...folderStreams.map(s => ({
+            ...s,
+            title: `${folder.text} - ${s.title}`
+        })));
+    }
+    return streams;
+}
+
+// ============ STREMIO ADDON ============
+const builder = new addonBuilder({
+    id: 'org.stremio.moviesda',
+    name: 'Moviesda Tamil Movies',
+    version: '2.0.0',
+    description: 'Stream Tamil movies from Moviesda. Search powered by site sitemap. Domain configurable.',
+    catalogs: [
+        { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [] },
+        { type: 'series', id: 'moviesda-latest-series', name: 'Moviesda Latest Series', extra: [] },
+        { type: 'movie', id: 'moviesda-search', name: 'Moviesda Search', extra: [{ name: 'search', isRequired: true }] },
+        { type: 'series', id: 'moviesda-series-search', name: 'Moviesda Series Search', extra: [{ name: 'search', isRequired: true }] }
+    ],
+    resources: ['stream', 'meta', 'catalog'],
+    types: ['movie', 'series'],
+    idPrefixes: ['moviesda:'],
+    behaviorHints: { configurable: true },
+    config: [{
+        type: 'text',
+        key: 'domain',
+        title: 'Moviesda Domain',
+        description: 'Current domain (e.g., moviesda37.com)',
+        default: DEFAULT_DOMAIN,
+        required: true
+    }]
+});
+
+builder.defineCatalogHandler(async (args) => {
+    const { type, extra, config } = args;
+    const query = extra && extra.search;
+
+    try {
+        const domain = await resolveDomain(config);
+        const index = await getMovieIndex(domain);
+        const results = query && query.length >= 2
+            ? await searchIndex(query, domain)
+            : index.slice().reverse(); // newest additions first
+
+        return {
+            metas: results
+                .filter(r => !type || r.type === type)
+                .slice(0, 100)
+                .map(r => ({
+                    id: r.id,
+                    type: r.type,
+                    name: r.name,
+                    poster: '',
+                    releaseInfo: r.releaseInfo,
+                }))
+        };
+    } catch (err) {
+        console.error('Catalog error:', err.message);
+        return { metas: [] };
+    }
+});
+
+builder.defineMetaHandler(async (args) => {
+    const { type, id, config } = args;
+    const domain = await resolveDomain(config);
+    const movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
+
+    try {
+        const html = await fetchHTML(movieUrl);
+        const $ = cheerio.load(html);
+
+        const title = $('h1').first().text().trim() || 'Unknown Movie';
+        const poster = $('img[src*="poster"]').first().attr('src') || '';
+        const description = $('.movie-synopsis').text().trim() || $('.pageDescr').text().trim() || '';
+        const yearMatch = title.match(/\((\d{4})\)/);
+        const year = yearMatch ? yearMatch[1] : '';
+
+        const genres = [];
+        $('.movie-info li').each((i, el) => {
+            const text = $(el).text().trim();
+            if (text.toLowerCase().startsWith('genres:')) {
+                text.replace('Genres:', '').split(',').forEach(g => genres.push(g.trim()));
+            }
+        });
+
+        const cleanTitle = title.replace(/\(\d{4}\)/, '').replace(/\s*(Tamil|Web Series|Movie|Full Movie Download).*$/i, '').trim();
+
+        return {
+            meta: {
+                id, type,
+                name: cleanTitle || 'Unknown',
+                poster: poster.startsWith('http') ? poster : resolveUrl(poster, movieUrl),
+                description,
+                releaseInfo: year,
+                genres,
+                background: poster.startsWith('http') ? poster : resolveUrl(poster, movieUrl),
+            }
+        };
+    } catch (err) {
+        return { meta: { id, type, name: id.split('/').filter(Boolean).pop() || 'Movie' } };
+    }
+});
+
+builder.defineStreamHandler(async (args) => {
+    const { id, config } = args;
+    const domain = await resolveDomain(config);
+    const movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
+
+    try {
+        const streams = await traverseFolders(movieUrl);
+        const unique = [];
+        const seen = new Set();
+        for (const s of streams) {
+            if (!seen.has(s.url)) {
+                seen.add(s.url);
+                unique.push({
+                    title: s.title,
+                    url: s.url,
+                    quality: mapQuality(s.quality),
+                    behaviorHints: { bingeGroup: `moviesda-${id}` }
+                });
+            }
+        }
+        unique.sort((a, b) => qualityScore(b.quality) - qualityScore(a.quality));
+        return { streams: unique };
+    } catch (err) {
+        console.error('Stream error:', err.message);
+        return { streams: [] };
+    }
+});
+
+module.exports = { getMovieIndex, searchIndex, traverseFolders, getDomainFromConfig, rewriteMovieUrl };
+
+// ============ WEB SERVER / INSTALL PAGE ============
+function landingPage(host, manifestUrl, domain) {
+    const installUrl = `stremio://${host}/manifest.json`;
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Moviesda for Stremio</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         font-family: 'Segoe UI', Arial, sans-serif; color:#eef0f4;
+         background: radial-gradient(circle at 20% 20%, #24304d, #0e1117 60%); }
+  .card { width:min(560px,92vw); padding:36px; border-radius:18px; text-align:center;
+          background:#181c25; box-shadow:0 20px 60px #0008; border:1px solid #ffffff14; }
+  h1 { margin:0 0 6px; font-size:30px; }
+  .sub { margin:0 0 24px; color:#9aa4b8; font-size:14px; }
+  .domain { background:#0d1016; border:1px solid #ffffff18; border-radius:10px;
+            padding:12px 16px; margin:18px 0 26px; font-size:14px; }
+  .domain b { color:#7ee2b8; font-family:Consolas,monospace; }
+  a.btn { display:block; width:100%; padding:15px; margin:10px 0; border-radius:10px;
+          text-decoration:none; font-weight:700; font-size:16px; }
+  .primary { background:#8a5aab; color:#fff; }
+  .secondary { background:#252b38; color:#dfe5ef; }
+  .manifest { margin-top:22px; font-size:12px; color:#788298; word-break:break-all; }
+  .manifest code { color:#a9b6cf; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>🎬 Moviesda for Stremio</h1>
+  <p class="sub">Tamil movies &amp; web series · highest quality first</p>
+  <div class="domain">Current site domain: <b>${domain}</b></div>
+  <a class="btn primary" href="${installUrl}">Install in Stremio</a>
+  <a class="btn secondary" href="/configure">Install with a custom domain</a>
+  <p class="manifest">Direct addon URL:<br><code>${manifestUrl}</code></p>
+</div>
+</body>
+</html>`;
+}
+
+if (require.main === module) {
+    const addonInterface = builder.getInterface();
+    const app = express();
+    app.set('trust proxy', true);
+
+    app.use(getRouter(addonInterface));
+
+    app.get('/', async (req, res) => {
+        try {
+            const domain = await getGlobalDomain();
+            const manifestUrl = `${req.protocol}://${req.get('host')}/manifest.json`;
+            res.setHeader('content-type', 'text/html; charset=utf-8');
+            res.end(landingPage(req.get('host'), manifestUrl, domain));
+        } catch (err) {
+            res.status(500).send(err.message);
+        }
+    });
+
+    app.get('/configure', async (req, res) => {
+        const domain = await getGlobalDomain();
+        const html = landingTemplate(addonInterface.manifest)
+            .replace(`value="${DEFAULT_DOMAIN}"`, `value="${domain}"`)
+            .replace('</body>', '<p style="text-align:center;opacity:.7;font-size:1.4vh"><a href="/">← Back to install page</a></p></body>');
+        res.setHeader('content-type', 'text/html; charset=utf-8');
+        res.end(html);
+    });
+
+    app.get('/health', async (req, res) => {
+        res.json({ ok: true, domain: await getGlobalDomain(), configUrl: CONFIG_URL });
+    });
+
+    const port = process.env.PORT || 7000;
+    app.listen(port, () => {
+        console.log(`Moviesda Stremio Addon v2 listening on port ${port}`);
+        console.log(`Install page:  http://localhost:${port}/`);
+        console.log(`Manifest:      http://localhost:${port}/manifest.json`);
+        console.log(`Global config: ${CONFIG_URL}`);
+    });
+}

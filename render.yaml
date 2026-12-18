@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: moviesda-stremio-addon
+    env: node
+    plan: free
+    region: singapore
+    buildCommand: npm install
+    startCommand: node index.js
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: GLOBAL_CONFIG_URL
+        value: https://raw.githubusercontent.com/tharun-37/moviesda-config/main/domain.json
