@@ -231,10 +231,24 @@ async function getMovieIndex(domain) {
     // Persisted index: survives restarts and avoids rebuilding on every launch
     try {
         const saved = JSON.parse(fs.readFileSync(getIndexPath(domain), 'utf8'));
-        if (saved.movies && saved.movies.length > 100 && Date.now() - saved.time < INDEX_TTL) {
-            cache.set(cacheKey, { data: saved.movies, time: saved.time });
-            console.log(`Loaded ${saved.movies.length} movies from cached index`);
-            return saved.movies;
+        const savedMovies = saved.movies;
+        // New format: { movies: [...], latestMovies: [...] }
+        // Old format: [...] (array directly)
+        if (Array.isArray(savedMovies)) {
+            // Old format - reconstruct latestMovies from the array
+            // We can't know which were from latest-updates, so use year >= 2025 as proxy
+            const latestMovies = savedMovies.filter(m => m.releaseInfo && parseInt(m.releaseInfo) >= 2025);
+            const result = { movies: savedMovies, latestMovies };
+            if (savedMovies.length > 100 && Date.now() - saved.time < INDEX_TTL) {
+                cache.set(cacheKey, { data: result, time: saved.time });
+                console.log(`Loaded ${savedMovies.length} movies from cached index (legacy format)`);
+                return result;
+            }
+        } else if (savedMovies && savedMovies.movies && savedMovies.movies.length > 100 && Date.now() - saved.time < INDEX_TTL) {
+            // New format
+            cache.set(cacheKey, { data: savedMovies, time: saved.time });
+            console.log(`Loaded ${savedMovies.movies.length} movies from cached index`);
+            return savedMovies;
         }
     } catch { /* no cache yet */ }
 
