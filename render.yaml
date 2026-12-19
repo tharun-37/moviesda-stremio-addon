@@ -1,9 +1,10 @@
 services:
   - type: web
-    name: moviesda-stremio-addon
-    env: node
+    name: moviesda-nuvio-addon
+    runtime: node
     plan: free
     region: singapore
+    branch: nuvio-addon
     buildCommand: npm install
     startCommand: node index.js
     healthCheckPath: /health
@@ -12,4 +13,4 @@ services:
       - key: NODE_VERSION
         value: "22"
       - key: GLOBAL_CONFIG_URL
-        value: https://raw.githubusercontent.com/tharun-37/moviesda-config/main/domain.json
+        value: https://raw.githubusercontent.com/tharun-37/moviesda-config/main/config.json
