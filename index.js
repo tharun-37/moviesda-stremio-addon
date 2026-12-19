@@ -765,32 +765,35 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
 
 // ============ STREMIO ADDON ============
 const builder = new addonBuilder({
-    id: 'org.stremio.moviesda',
-    name: 'Moviesda Tamil Movies',
-    version: '2.1.3',
-    description: 'Direct Moviesda streams on Cinemeta movies and series. One shared domain for all users.',
+    id: 'org.moviesda.nuvio.addon',
+    name: 'Moviesda + IsaiDub (Nuvio)',
+    version: '1.0.0',
+    description: 'Tamil Moviesda and IsaiDub dubbed movies/series with direct streams. Nuvio/Stremio addon protocol.',
+    logo: 'https://moviesda-stremio-addon.onrender.com/logo.png',
     catalogs: [
-        { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [] },
-        { type: 'series', id: 'moviesda-latest-series', name: 'Moviesda Latest Series', extra: [] },
-        { type: 'movie', id: 'moviesda-search', name: 'Moviesda Search', extra: [{ name: 'search', isRequired: true }] },
-        { type: 'series', id: 'moviesda-series-search', name: 'Moviesda Series Search', extra: [{ name: 'search', isRequired: true }] },
-        { type: 'movie', id: 'dubbed-latest', name: 'IsaiDub Movies', extra: [] },
-        { type: 'series', id: 'dubbed-latest-series', name: 'IsaiDub Series', extra: [] },
-        { type: 'movie', id: 'dubbed-search', name: 'IsaiDub Search', extra: [{ name: 'search', isRequired: true }] },
-        { type: 'series', id: 'dubbed-series-search', name: 'IsaiDub Series Search', extra: [{ name: 'search', isRequired: true }] }
+        { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [{ name: 'skip' }] },
+        { type: 'series', id: 'moviesda-latest-series', name: 'Moviesda Latest Series', extra: [{ name: 'skip' }] },
+        { type: 'movie', id: 'moviesda-search', name: 'Moviesda Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] },
+        { type: 'series', id: 'moviesda-series-search', name: 'Moviesda Series Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] },
+        { type: 'movie', id: 'dubbed-latest', name: 'IsaiDub Movies', extra: [{ name: 'skip' }] },
+        { type: 'series', id: 'dubbed-latest-series', name: 'IsaiDub Series', extra: [{ name: 'skip' }] },
+        { type: 'movie', id: 'dubbed-search', name: 'IsaiDub Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] },
+        { type: 'series', id: 'dubbed-series-search', name: 'IsaiDub Series Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] }
     ],
     resources: [
-        { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:'] },
+        { name: 'catalog', types: ['movie', 'series'], idPrefixes: [] },
         { name: 'meta', types: ['movie', 'series'], idPrefixes: ['moviesda:', 'isaidub:'] },
-        'catalog'
+        { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:'] }
     ],
     types: ['movie', 'series'],
-    idPrefixes: ['moviesda:', 'isaidub:']
+    idPrefixes: ['moviesda:', 'isaidub:'],
+    behaviorHints: { configurable: false, configurationRequired: false }
 });
 
 builder.defineCatalogHandler(async (args) => {
     const { type, id, extra } = args;
     const query = extra && extra.search;
+    const skip = parseInt(extra && extra.skip, 10) || 0;
     console.log('CATALOG args:', JSON.stringify({ type, id, extra }));
 
     try {
@@ -834,9 +837,10 @@ builder.defineCatalogHandler(async (args) => {
             results = [...allMovies].reverse();
         }
 
+        let filtered = results.filter(r => !type || r.type === type);
+        if (skip > 0) filtered = filtered.slice(skip);
         return {
-            metas: results
-                .filter(r => !type || r.type === type)
+            metas: filtered
                 .slice(0, 100)
                 .map(r => ({
                     id: r.id,
@@ -855,14 +859,35 @@ builder.defineCatalogHandler(async (args) => {
 builder.defineMetaHandler(async (args) => {
     const { type, id } = args;
     const domain = await getGlobalDomain();
-    const movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
+    let movieUrl;
+    if (id.startsWith('isaidub:')) {
+        movieUrl = id.replace('isaidub:', '');
+    } else {
+        movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
+    }
 
     try {
         const html = await fetchHTML(movieUrl);
         const $ = cheerio.load(html);
 
-        const title = $('h1').first().text().trim() || 'Unknown Movie';
-        const poster = $('img[src*="poster"]').first().attr('src') || '';
+        let title = $('h1').first().text().trim();
+        if (!title || /^download/i.test(title)) {
+            $('.line').each((i, el) => {
+                const text = $(el).text().trim();
+                if (/\((?:19|20)\d{2}\)|season/i.test(text)) {
+                    title = text;
+                    return false;
+                }
+            });
+        }
+        if (!title) {
+            title = $('title').text().replace(/\s*Download\s+/i,'').replace(/\s+isaiDub.*$/i,'').trim();
+        }
+        title = title || 'Unknown Movie';
+        const poster = $('img[src*="poster"]').first().attr('src')
+            || $('img[src*="uploads/shots"]').first().attr('src')
+            || $('img[src*="/uploads/"]').first().attr('src')
+            || '';
         const description = $('.movie-synopsis').text().trim() || $('.pageDescr').text().trim() || '';
         const yearMatch = title.match(/\((\d{4})\)/);
         const year = yearMatch ? yearMatch[1] : '';
@@ -877,15 +902,17 @@ builder.defineMetaHandler(async (args) => {
 
         const cleanTitle = title.replace(/\(\d{4}\)/, '').replace(/\s*(Tamil|Web Series|Movie|Full Movie Download).*$/i, '').trim();
 
+        const posterUrl = poster
+            ? (poster.startsWith('http') ? poster : resolveUrl(poster, movieUrl))
+            : '';
         return {
             meta: {
                 id, type,
                 name: cleanTitle || 'Unknown',
-                poster: poster.startsWith('http') ? poster : resolveUrl(poster, movieUrl),
+                ...(posterUrl ? { poster: posterUrl, background: posterUrl } : {}),
                 description,
                 releaseInfo: year,
                 genres,
-                background: poster.startsWith('http') ? poster : resolveUrl(poster, movieUrl),
             }
         };
     } catch (err) {
@@ -943,13 +970,13 @@ module.exports = { getMovieIndex, searchIndex, traverseFolders, rewriteMovieUrl,
 
 // ============ WEB SERVER / INSTALL PAGE ============
 function landingPage(host, manifestUrl, domain) {
-    const installUrl = `stremio://${host}/manifest.json`;
+    const installUrl = `nuvio://${host}/manifest.json`;
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Moviesda for Stremio</title>
+<title>Moviesda + IsaiDub for Nuvio</title>
 <style>
   * { box-sizing: border-box; }
   body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
@@ -971,11 +998,11 @@ function landingPage(host, manifestUrl, domain) {
 </head>
 <body>
 <div class="card">
-  <h1>🎬 Moviesda for Stremio</h1>
-  <p class="sub">Tamil movies &amp; web series · highest quality first</p>
+  <h1>Moviesda + IsaiDub for Nuvio</h1>
+  <p class="sub">Tamil movies &amp; dubbed series · highest quality first</p>
   <div class="domain">Shared site domain: <b>${domain}</b></div>
-  <a class="btn primary" href="${installUrl}">Install in Stremio</a>
-  <p class="sub" style="margin-top:14px">One shared install link for everyone. The domain is updated globally by the addon owner.</p>
+  <a class="btn primary" href="${installUrl}">Install in Nuvio</a>
+  <p class="sub" style="margin-top:14px">Local Nuvio build. One shared install link; the domain is updated globally by the addon owner.</p>
   <p class="manifest">Direct addon URL:<br><code>${manifestUrl}</code></p>
 </div>
 </body>
@@ -986,6 +1013,16 @@ if (require.main === module) {
     const addonInterface = builder.getInterface();
     const app = express();
     app.set('trust proxy', true);
+
+    // Nuvio expects CORS and Cache-Control on every response.
+    app.use((req, res, next) => {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        if (req.method === 'OPTIONS') return res.sendStatus(204);
+        next();
+    });
 
     app.use(getRouter(addonInterface));
 
@@ -1007,9 +1044,9 @@ if (require.main === module) {
         res.json({ ok: true, domain: await getGlobalDomain(), configUrl: CONFIG_URL });
     });
 
-    const port = process.env.PORT || 7000;
+    const port = process.env.PORT || 7101;
     app.listen(port, () => {
-        console.log(`Moviesda Stremio Addon v2 listening on port ${port}`);
+        console.log(`Moviesda Nuvio Addon v1 listening on port ${port}`);
         console.log(`Install page:  http://localhost:${port}/`);
         console.log(`Manifest:      http://localhost:${port}/manifest.json`);
         console.log(`Global config: ${CONFIG_URL}`);
