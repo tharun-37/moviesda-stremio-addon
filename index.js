@@ -14,9 +14,11 @@ const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
 
 // In-memory cache
 const cache = new Map();
-const CACHE_TTL = 1000 * 60 * 30; // 30 minutes
-const INDEX_TTL = 1000 * 60 * 60 * 6; // 6 hours for movie index
+const CACHE_TTL = Number(process.env.CACHE_TTL_MINUTES || 10) * 60 * 1000; // default 10 minutes
+const INDEX_TTL = CACHE_TTL; // in-memory catalog freshness
+const INDEX_CACHE_TTL = 1000 * 60 * 60 * 24 * 7; // 7 days (file fallback only)
 const INDEX_CACHE_VERSION = 'v3'; // bump to invalidate old cached index files
+const AUTO_REFRESH_MS = Number(process.env.CATALOG_REFRESH_MINUTES || 15) * 60 * 1000;
 
 // ============ UTILITIES ============
 function getCache(key, ttl = CACHE_TTL) {
@@ -332,6 +334,32 @@ function getIndexPath(domain) {
     return path.join(__dirname, `index-${domain.replace(/[^a-z0-9.-]/gi, '_')}-${INDEX_CACHE_VERSION}.json`);
 }
 
+async function refreshCatalogCaches(reason = 'scheduled') {
+    const startedAt = Date.now();
+    try {
+        const config = await getGlobalConfig().catch(() => ({ domain: DEFAULT_DOMAIN, latestUrl: '/moviesda-tamil-movies-2026/' }));
+        const domain = config.domain || DEFAULT_DOMAIN;
+        const latestUrl = config.latestUrl || '/moviesda-tamil-movies-2026/';
+        for (const key of Array.from(cache.keys())) {
+            if (key.startsWith('index:') || key.startsWith('latest:') || key.startsWith('search:') || key.startsWith('dubbed-search:') || key.startsWith('dubbed:latest:')) {
+                cache.delete(key);
+            }
+        }
+        await getMovieIndex(domain, latestUrl);
+        console.log(`[cache] refreshed catalogs (${reason}) in ${Date.now() - startedAt}ms`);
+    } catch (err) {
+        console.error('[cache] refresh failed:', err && err.message || err);
+    }
+}
+
+let _autoRefreshStarted = false;
+function scheduleAutoRefresh() {
+    if (_autoRefreshStarted) return;
+    _autoRefreshStarted = true;
+    setInterval(() => { refreshCatalogCaches('interval').catch(() => {}); }, AUTO_REFRESH_MS).unref?.();
+    console.log(`[cache] auto refresh every ${Math.round(AUTO_REFRESH_MS / 60000)} minutes`);
+}
+
 async function getMovieIndex(domain, latestUrl = '/moviesda-tamil-movies-2026/') {
     const cacheKey = `index:${domain}:${INDEX_CACHE_VERSION}`;
     const cached = cache.get(cacheKey);
@@ -350,12 +378,12 @@ async function getMovieIndex(domain, latestUrl = '/moviesda-tamil-movies-2026/')
             // We can't know which were from latest-updates, so use year >= 2025 as proxy
             const latestMovies = savedMovies.filter(m => m.releaseInfo && parseInt(m.releaseInfo) >= 2025);
             const result = { movies: savedMovies, latestMovies };
-            if (savedMovies.length > 100 && Date.now() - saved.time < INDEX_TTL) {
+            if (savedMovies.length > 100 && Date.now() - saved.time < INDEX_CACHE_TTL) { // file fallback only
                 cache.set(cacheKey, { data: result, time: saved.time });
                 console.log(`Loaded ${savedMovies.length} movies from cached index (legacy format)`);
                 return result;
             }
-        } else if (savedMovies && savedMovies.movies && savedMovies.movies.length > 100 && Date.now() - saved.time < INDEX_TTL) {
+        } else if (savedMovies && savedMovies.movies && savedMovies.movies.length > 100 && Date.now() - saved.time < INDEX_CACHE_TTL) { // file fallback only
             // New format
             cache.set(cacheKey, { data: savedMovies, time: saved.time });
             console.log(`Loaded ${savedMovies.movies.length} movies from cached index`);
@@ -890,7 +918,7 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
 const builder = new addonBuilder({
     id: 'org.stremio.moviesda',
     name: 'Moviesda Tamil Movies',
-    version: '2.2.0',
+    version: '2.2.1',
     description: 'Direct Moviesda streams on Cinemeta movies and series. One shared domain for all users.',
     catalogs: [
         { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [] },
@@ -1162,6 +1190,9 @@ if (require.main === module) {
         res.json({ ok: true, domain: await getGlobalDomain(), configUrl: CONFIG_URL });
     });
 
+    scheduleAutoRefresh();
+    // Warm catalog cache in background so first live users get fresh data.
+    refreshCatalogCaches('startup').catch(() => {});
     const port = process.env.PORT || 7000;
     app.listen(port, () => {
         console.log(`Moviesda Stremio Addon v2 listening on port ${port}`);
