@@ -531,6 +531,118 @@ async function findMoviesdaUrl(type, rawImdbId, domain, latestUrl = '/moviesda-t
     });
 }
 
+function parseEpisodeInfo(text, href = '') {
+    const s = String(text || '') + ' ' + String(href || '');
+    const seasonMatch = s.match(/season\s*[-_ ]*(\d+)/i) || s.match(/\bS(\d{1,2})\b/i);
+    const epMatch = s.match(/epi(?:sode)?\s*[-_ ]*(\d+)/i) || s.match(/\bE(\d{1,3})\b/i) || s.match(/day\s*[-_ ]*(\d+)/i);
+    const season = seasonMatch ? parseInt(seasonMatch[1], 10) : 1;
+    const episode = epMatch ? parseInt(epMatch[1], 10) : null;
+    return { season, episode };
+}
+
+function makeEpisodeVideoId(baseId, season, episode, pageUrl, title) {
+    return `${baseId}::s${season}e${episode}::${encodeURIComponent(pageUrl)}::${encodeURIComponent(title || '')}`;
+}
+
+function parseEpisodeVideoId(id) {
+    const m = String(id || '').match(/^(.*)::s(\d+)e(\d+)::([^:]+)(?:::(.*))?$/);
+    if (!m) return null;
+    return {
+        baseId: m[1],
+        season: parseInt(m[2], 10),
+        episode: parseInt(m[3], 10),
+        pageUrl: decodeURIComponent(m[4]),
+        title: m[5] ? decodeURIComponent(m[5]) : ''
+    };
+}
+
+async function collectSeriesEpisodes(seriesUrl, baseId) {
+    const seen = new Set();
+    const episodes = [];
+
+    async function addEpisodeFromDownloadPage(pageUrl, textHint) {
+        const abs = resolveUrl(pageUrl, seriesUrl);
+        const info = parseEpisodeInfo(textHint, abs);
+        if (!info.episode) return;
+        const key = `${info.season}:${info.episode}:${abs}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        episodes.push({
+            id: makeEpisodeVideoId(baseId, info.season, info.episode, abs, textHint),
+            title: textHint || `Season ${info.season} Episode ${info.episode}`,
+            season: info.season,
+            episode: info.episode,
+        });
+    }
+
+    const rootLinks = await getFolderLinks(seriesUrl);
+    const rootDownloads = await getDownloadLinks(seriesUrl).catch(() => []);
+    for (const dl of rootDownloads) await addEpisodeFromDownloadPage(dl.url, dl.text);
+    for (let page = 2; page <= 10; page++) {
+        const pageUrl = seriesUrl + (seriesUrl.includes('?') ? '&' : '?') + 'page=' + page;
+        const dls = await getDownloadLinks(pageUrl).catch(() => []);
+        if (!dls.length) break;
+        for (const dl of dls) await addEpisodeFromDownloadPage(dl.url, dl.text);
+    }
+
+    const seasonLinks = rootLinks.filter(l => /season/i.test(l.text + ' ' + l.url) || /\/movie\/.+-season-\d+/i.test(l.url));
+    const leafLinks = seasonLinks.length ? seasonLinks : (rootDownloads.length ? [] : rootLinks);
+
+    for (const seasonLink of leafLinks) {
+        const seasonInfo = parseEpisodeInfo(seasonLink.text, seasonLink.url);
+        const qualityLinks = await getFolderLinks(seasonLink.url).catch(() => []);
+        const candidates = qualityLinks.length ? qualityLinks : [seasonLink];
+        const preferred = candidates.find(l => /720p|hd/i.test(l.text + ' ' + l.url))
+            || candidates.find(l => /1080p/i.test(l.text + ' ' + l.url))
+            || candidates.find(l => /360p/i.test(l.text + ' ' + l.url))
+            || candidates[0];
+        if (!preferred) continue;
+        const dls = await getDownloadLinks(preferred.url).catch(() => []);
+        for (const dl of dls) {
+            const info = parseEpisodeInfo(dl.text, dl.url);
+            const season = info.season || seasonInfo.season || 1;
+            const episode = info.episode;
+            if (!episode) continue;
+            const abs = resolveUrl(dl.url, preferred.url);
+            const key = `${season}:${episode}:${abs}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            episodes.push({
+                id: makeEpisodeVideoId(baseId, season, episode, abs, dl.text),
+                title: dl.text || `Season ${season} Episode ${episode}`,
+                season,
+                episode
+            });
+        }
+        for (let page = 2; page <= 10; page++) {
+            const pageUrl = preferred.url + (preferred.url.includes('?') ? '&' : '?') + 'page=' + page;
+            const pdls = await getDownloadLinks(pageUrl).catch(() => []);
+            if (!pdls.length) break;
+            for (const dl of pdls) {
+                const info = parseEpisodeInfo(dl.text, dl.url);
+                const season = info.season || seasonInfo.season || 1;
+                const episode = info.episode;
+                if (!episode) continue;
+                const abs = resolveUrl(dl.url, preferred.url);
+                const key = `${season}:${episode}:${abs}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                episodes.push({ id: makeEpisodeVideoId(baseId, season, episode, abs, dl.text), title: dl.text || `Season ${season} Episode ${episode}`, season, episode });
+            }
+        }
+    }
+
+    if (!episodes.length && rootDownloads.length) {
+        rootDownloads.forEach((dl, idx) => {
+            const episode = idx + 1;
+            episodes.push({ id: makeEpisodeVideoId(baseId, 1, episode, resolveUrl(dl.url, seriesUrl), dl.text), title: dl.text || `Episode ${episode}`, season: 1, episode });
+        });
+    }
+
+    episodes.sort((a,b)=> (a.season-b.season) || (a.episode-b.episode));
+    return episodes;
+}
+
 // ============ FOLDER TRAVERSAL FOR STREAMS ============
 async function getFolderLinks(pageUrl) {
     return cachedRequest(`folders:${pageUrl}`, CACHE_TTL, async () => {
@@ -651,6 +763,17 @@ function probeMediaUrl(url) {
     });
 }
 
+async function resolveStreamsFromDownloadPage(downloadPageUrl, textHint = '') {
+    const url = await getStreamUrl(downloadPageUrl);
+    if (!url) return [];
+    const label = (textHint || 'Stream').replace(/isaiDub.?io?s*[-:]?s*/gi,'').replace(/Moviesda.?Mobi?s*/gi,'').trim() || 'Stream';
+    return [{
+        url,
+        title: label,
+        quality: parseQualityFromText(label) || parseQualityFromText(downloadPageUrl) || 'HD'
+    }];
+}
+
 async function getStreamUrl(downloadPageUrl) {
     return cachedRequest(`stream:${downloadPageUrl}`, STREAM_CACHE_TTL, async () => {
         const resolveStartedAt = Date.now();
@@ -767,7 +890,7 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
 const builder = new addonBuilder({
     id: 'org.stremio.moviesda',
     name: 'Moviesda Tamil Movies',
-    version: '2.1.3',
+    version: '2.2.0',
     description: 'Direct Moviesda streams on Cinemeta movies and series. One shared domain for all users.',
     catalogs: [
         { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [] },
@@ -855,14 +978,35 @@ builder.defineCatalogHandler(async (args) => {
 builder.defineMetaHandler(async (args) => {
     const { type, id } = args;
     const domain = await getGlobalDomain();
-    const movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
+    let movieUrl;
+    if (id.startsWith('isaidub:')) {
+        movieUrl = id.replace('isaidub:', '');
+    } else {
+        movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
+    }
 
     try {
         const html = await fetchHTML(movieUrl);
         const $ = cheerio.load(html);
 
-        const title = $('h1').first().text().trim() || 'Unknown Movie';
-        const poster = $('img[src*="poster"]').first().attr('src') || '';
+        let title = $('h1').first().text().trim();
+        if (!title || /^download/i.test(title)) {
+            $('.line').each((i, el) => {
+                const text = $(el).text().trim();
+                if (/\((?:19|20)\d{2}\)|season/i.test(text)) {
+                    title = text;
+                    return false;
+                }
+            });
+        }
+        if (!title) {
+            title = $('title').text().replace(/\s*Download\s+/i,'').replace(/\s+isaiDub.*$/i,'').trim();
+        }
+        title = title || 'Unknown Movie';
+        const poster = $('img[src*="poster"]').first().attr('src')
+            || $('img[src*="uploads/shots"]').first().attr('src')
+            || $('img[src*="/uploads/"]').first().attr('src')
+            || '';
         const description = $('.movie-synopsis').text().trim() || $('.pageDescr').text().trim() || '';
         const yearMatch = title.match(/\((\d{4})\)/);
         const year = yearMatch ? yearMatch[1] : '';
@@ -877,17 +1021,20 @@ builder.defineMetaHandler(async (args) => {
 
         const cleanTitle = title.replace(/\(\d{4}\)/, '').replace(/\s*(Tamil|Web Series|Movie|Full Movie Download).*$/i, '').trim();
 
-        return {
-            meta: {
-                id, type,
-                name: cleanTitle || 'Unknown',
-                poster: poster.startsWith('http') ? poster : resolveUrl(poster, movieUrl),
-                description,
-                releaseInfo: year,
-                genres,
-                background: poster.startsWith('http') ? poster : resolveUrl(poster, movieUrl),
-            }
+        const posterUrl = poster ? (poster.startsWith('http') ? poster : resolveUrl(poster, movieUrl)) : '';
+        const meta = {
+            id, type,
+            name: cleanTitle || 'Unknown',
+            ...(posterUrl ? { poster: posterUrl, background: posterUrl } : {}),
+            description,
+            releaseInfo: year,
+            genres,
         };
+        if (type === 'series') {
+            const videos = await collectSeriesEpisodes(movieUrl, id).catch(() => []);
+            if (videos.length) meta.videos = videos;
+        }
+        return { meta };
     } catch (err) {
         return { meta: { id, type, name: id.split('/').filter(Boolean).pop() || 'Movie' } };
     }
@@ -902,7 +1049,10 @@ builder.defineStreamHandler(async (args) => {
 
     try {
         let movieUrl;
-        if (id.startsWith('tt')) {
+        const episodeMeta = parseEpisodeVideoId(id);
+        if (episodeMeta) {
+            movieUrl = episodeMeta.pageUrl;
+        } else if (id.startsWith('tt')) {
             // Cinemeta search result: map its IMDb ID to the matching Moviesda page.
             movieUrl = await findMoviesdaUrl(type, id, domain, config.latestUrl);
             if (!movieUrl) return { streams: [] };
@@ -916,7 +1066,12 @@ builder.defineStreamHandler(async (args) => {
             return { streams: [] };
         }
 
-        const streams = await traverseFolders(movieUrl);
+        // For series base IDs (no specific episode selected), don't guess; meta provides episodes.
+        if (type === 'series' && !episodeMeta && /-web-series\/?$/.test(movieUrl)) {
+            return { streams: [] };
+        }
+
+        const streams = episodeMeta ? await resolveStreamsFromDownloadPage(movieUrl, episodeMeta.title || '') : await traverseFolders(movieUrl);
         timing('folder traversal', startedAt);
         const unique = [];
         const seen = new Set();
