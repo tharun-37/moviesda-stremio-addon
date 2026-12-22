@@ -920,7 +920,7 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
 const builder = new addonBuilder({
     id: 'org.stremio.moviesda',
     name: 'Moviesda Tamil Movies',
-    version: '2.2.1',
+    version: '2.2.2',
     description: 'Direct Moviesda streams on Cinemeta movies and series. One shared domain for all users.',
     catalogs: [
         { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [] },
