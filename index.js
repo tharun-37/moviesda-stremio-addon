@@ -338,6 +338,8 @@ async function refreshCatalogCaches(reason = 'scheduled') {
     const startedAt = Date.now();
     try {
         const config = await getGlobalConfig().catch(() => ({ domain: DEFAULT_DOMAIN, latestUrl: '/moviesda-tamil-movies-2026/' }));
+        // Remove persisted index file so next getMovieIndex rebuilds from site
+        try { fs.rmSync(getIndexPath(config.domain || DEFAULT_DOMAIN), { force: true }); } catch {}
         const domain = config.domain || DEFAULT_DOMAIN;
         const latestUrl = config.latestUrl || '/moviesda-tamil-movies-2026/';
         for (const key of Array.from(cache.keys())) {
