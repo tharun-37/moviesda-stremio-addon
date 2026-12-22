@@ -338,6 +338,8 @@ async function refreshCatalogCaches(reason = 'scheduled') {
     const startedAt = Date.now();
     try {
         const config = await getGlobalConfig().catch(() => ({ domain: DEFAULT_DOMAIN, latestUrl: '/moviesda-tamil-movies-2026/' }));
+        // Remove persisted index file so next getMovieIndex rebuilds from site
+        try { fs.rmSync(getIndexPath(config.domain || DEFAULT_DOMAIN), { force: true }); } catch {}
         const domain = config.domain || DEFAULT_DOMAIN;
         const latestUrl = config.latestUrl || '/moviesda-tamil-movies-2026/';
         for (const key of Array.from(cache.keys())) {
@@ -925,7 +927,7 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
 const builder = new addonBuilder({
     id: 'org.moviesda.nuvio.addon',
     name: 'Moviesda + IsaiDub (Nuvio)',
-    version: '1.0.0',
+    version: '1.0.1',
     description: 'Tamil Moviesda and IsaiDub dubbed movies/series with direct streams. Nuvio/Stremio addon protocol.',
     logo: 'https://moviesda-stremio-addon.onrender.com/logo.png',
     catalogs: [
