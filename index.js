@@ -6,11 +6,10 @@ const fs = require('fs');
 const path = require('path');
 const express = require('express');
 const getRouter = require('stremio-addon-sdk/src/getRouter');
-const { getGlobalDomain, getGlobalConfig, CONFIG_URL } = require('./globalConfig');
+const { getGlobalDomain, getGlobalConfig, CONFIG_URL, DEFAULT_DUBBED_DOMAIN } = require('./globalConfig');
 
 // ============ CONFIGURATION ============
 const DEFAULT_DOMAIN = 'moviesda37.com';
-const DUBBED_DOMAIN = 'isaidub.green';
 const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
 
 // In-memory cache
@@ -85,6 +84,19 @@ function rewriteMovieUrl(rawUrl, targetDomain) {
     try {
         const url = new URL(rawUrl);
         if (/moviesda/i.test(url.hostname) && url.hostname !== targetDomain) {
+            url.hostname = targetDomain;
+            return url.href;
+        }
+    } catch { /* not a full URL - leave it alone */ }
+    return rawUrl;
+}
+
+// Same for IsaiDub IDs: when the owner changes dubbedDomain in config.json,
+// saved isaidub: links from the old domain are transparently rewritten.
+function rewriteDubbedUrl(rawUrl, targetDomain) {
+    try {
+        const url = new URL(rawUrl);
+        if (/isai?dub/i.test(url.hostname) && url.hostname !== targetDomain) {
             url.hostname = targetDomain;
             return url.href;
         }
@@ -265,7 +277,7 @@ async function buildIndexFromYearlyArchive(movies, pageUrl, domain, maxPages = 5
 }
 
 async function buildDubbedIndex(movies, domain) {
-    // Fetch from isaidub.green - Tamil All Dubbed Movies page
+    // Fetch from the configured IsaiDub domain - Tamil All Dubbed Movies page
     const pageUrl = `https://${domain}/tamil-dubbed-hollywood-movies/`;
     let currentPage = 1;
     let totalPages = 1;
@@ -288,7 +300,7 @@ async function buildDubbedIndex(movies, domain) {
                     
                     // Only add if it's a dubbed movie or series
                     if (slug.includes('-tamil-dubbed-movie') || slug.includes('-tamil-dubbed-web-series')) {
-                        // Strip "movie/" prefix for isaidub.green URLs
+                        // Strip "movie/" prefix from IsaiDub item URLs
                         const cleanSlug = slug.replace(/^movie\//, '');
                         const { title, year } = parseSlug(cleanSlug);
                         if (title && title.length >= 2) {
@@ -331,24 +343,26 @@ async function buildDubbedIndex(movies, domain) {
     }
 }
 
-function getIndexPath(domain) {
-    return path.join(__dirname, `index-${domain.replace(/[^a-z0-9.-]/gi, '_')}-${INDEX_CACHE_VERSION}.json`);
+function getIndexPath(domain, dubbedDomain = DEFAULT_DUBBED_DOMAIN) {
+    return path.join(__dirname, `index-${domain.replace(/[^a-z0-9.-]/gi, '_')}-${dubbedDomain.replace(/[^a-z0-9.-]/gi, '_')}-${INDEX_CACHE_VERSION}.json`);
 }
 
 async function refreshCatalogCaches(reason = 'scheduled') {
     const startedAt = Date.now();
     try {
-        const config = await getGlobalConfig().catch(() => ({ domain: DEFAULT_DOMAIN, latestUrl: '/moviesda-tamil-movies-2026/' }));
-        // Remove persisted index file so next getMovieIndex rebuilds from site
-        try { fs.rmSync(getIndexPath(config.domain || DEFAULT_DOMAIN), { force: true }); } catch {}
+        const config = await getGlobalConfig().catch(() => ({ domain: DEFAULT_DOMAIN, dubbedDomain: DEFAULT_DUBBED_DOMAIN, latestUrl: '/moviesda-tamil-movies-2026/' }));
         const domain = config.domain || DEFAULT_DOMAIN;
+        const dubbedDomain = config.dubbedDomain || DEFAULT_DUBBED_DOMAIN;
         const latestUrl = config.latestUrl || '/moviesda-tamil-movies-2026/';
+        // Remove persisted index files (current + legacy) so next getMovieIndex rebuilds from site
+        try { fs.rmSync(getIndexPath(domain, dubbedDomain), { force: true }); } catch {}
+        try { fs.rmSync(getIndexPath(domain), { force: true }); } catch {}
         for (const key of Array.from(cache.keys())) {
             if (key.startsWith('index:') || key.startsWith('latest:') || key.startsWith('search:') || key.startsWith('dubbed-search:') || key.startsWith('dubbed:latest:')) {
                 cache.delete(key);
             }
         }
-        await getMovieIndex(domain, latestUrl);
+        await getMovieIndex(domain, latestUrl, dubbedDomain);
         console.log(`[cache] refreshed catalogs (${reason}) in ${Date.now() - startedAt}ms`);
     } catch (err) {
         console.error('[cache] refresh failed:', err && err.message || err);
@@ -363,8 +377,8 @@ function scheduleAutoRefresh() {
     console.log(`[cache] auto refresh every ${Math.round(AUTO_REFRESH_MS / 60000)} minutes`);
 }
 
-async function getMovieIndex(domain, latestUrl = '/moviesda-tamil-movies-2026/') {
-    const cacheKey = `index:${domain}:${INDEX_CACHE_VERSION}`;
+async function getMovieIndex(domain, latestUrl = '/moviesda-tamil-movies-2026/', dubbedDomain = DEFAULT_DUBBED_DOMAIN) {
+    const cacheKey = `index:${domain}:${dubbedDomain}:${INDEX_CACHE_VERSION}`;
     const cached = cache.get(cacheKey);
     if (cached && Date.now() - cached.time < INDEX_TTL) {
         return cached.data;
@@ -372,7 +386,7 @@ async function getMovieIndex(domain, latestUrl = '/moviesda-tamil-movies-2026/')
 
     // Persisted index: survives restarts and avoids rebuilding on every launch
     try {
-        const saved = JSON.parse(fs.readFileSync(getIndexPath(domain), 'utf8'));
+        const saved = JSON.parse(fs.readFileSync(getIndexPath(domain, dubbedDomain), 'utf8'));
         const savedMovies = saved.movies;
         // New format: { movies: [...], latestMovies: [...] }
         // Old format: [...] (array directly)
@@ -431,15 +445,15 @@ async function getMovieIndex(domain, latestUrl = '/moviesda-tamil-movies-2026/')
     }
     console.log(`  + A-Z: ${movies.length} movies total`);
     
-    // Source 4: Dubbed movies from isaidub.green
+    // Source 4: Dubbed movies from the configured IsaiDub domain
     const dubbedMovies = [];
-    await buildDubbedIndex(dubbedMovies, DUBBED_DOMAIN);
-    console.log(`  + dubbed: ${dubbedMovies.length} movies from ${DUBBED_DOMAIN}`);
+    await buildDubbedIndex(dubbedMovies, dubbedDomain);
+    console.log(`  + dubbed: ${dubbedMovies.length} movies from ${dubbedDomain}`);
     
     const result = { movies, latestMovies, dubbedMovies };
     cache.set(cacheKey, { data: result, time: Date.now() });
     try {
-        fs.writeFileSync(getIndexPath(domain), JSON.stringify({ time: Date.now(), movies: result }));
+        fs.writeFileSync(getIndexPath(domain, dubbedDomain), JSON.stringify({ time: Date.now(), movies: result }));
     } catch (err) {
         console.error(`  index cache write failed: ${err.message}`);
     }
@@ -447,8 +461,8 @@ async function getMovieIndex(domain, latestUrl = '/moviesda-tamil-movies-2026/')
 }
 
 // Search the local index
-async function searchIndex(query, domain, latestUrl = '/moviesda-tamil-movies-2026/') {
-    const indexData = await getMovieIndex(domain, latestUrl);
+async function searchIndex(query, domain, latestUrl = '/moviesda-tamil-movies-2026/', dubbedDomain = DEFAULT_DUBBED_DOMAIN) {
+    const indexData = await getMovieIndex(domain, latestUrl, dubbedDomain);
     const movies = indexData.movies || indexData; // backward compat
     const q = query.toLowerCase().trim();
     
@@ -535,15 +549,15 @@ async function getCinemetaMeta(type, imdbId) {
     });
 }
 
-async function findMoviesdaUrl(type, rawImdbId, domain, latestUrl = '/moviesda-tamil-movies-2026/') {
+async function findMoviesdaUrl(type, rawImdbId, domain, latestUrl = '/moviesda-tamil-movies-2026/', dubbedDomain = DEFAULT_DUBBED_DOMAIN) {
     const imdbId = String(rawImdbId || '').match(/tt\d+/)?.[0];
     if (!imdbId) return null;
 
-    return cachedRequest(`imdb:${type}:${imdbId}:${domain}`, CACHE_TTL, async () => {
+    return cachedRequest(`imdb:${type}:${imdbId}:${domain}:${dubbedDomain}`, CACHE_TTL, async () => {
         const meta = await getCinemetaMeta(type, imdbId);
         if (!meta) return null;
 
-        const indexData = await getMovieIndex(domain, latestUrl);
+        const indexData = await getMovieIndex(domain, latestUrl, dubbedDomain);
         const movies = indexData.movies || indexData; // backward compat
         let best = null;
         let bestScore = 0;
@@ -724,7 +738,7 @@ async function resolveOnestreamPageUrl(downloadPageUrl) {
             const html = await fetchHTML(downloadPageUrl, 8000);
             const $ = cheerio.load(html);
 
-            const isIsaidub = downloadPageUrl.includes('isaidub') || html.includes('dubpage.xyz');
+            const isIsaidub = /isai?dub/i.test(downloadPageUrl) || html.includes('dubpage.xyz');
             if (isIsaidub) {
                 const dubpageLink = $('a[href*="dubpage.xyz/download/view/"]').first().attr('href');
                 const idMatch = dubpageLink && dubpageLink.match(/\/download\/view\/(\d+)/i);
@@ -1052,7 +1066,7 @@ function buildManifest(flavor = 'stremio') {
     return {
         id: isNuvio ? 'org.moviesda.nuvio.addon' : 'org.stremio.moviesda',
         name: isNuvio ? 'Moviesda + IsaiDub (Nuvio)' : 'Moviesda Tamil Movies',
-        version: isNuvio ? '1.1.0' : '2.3.0',
+        version: isNuvio ? '1.1.1' : '2.3.1',
         description: isNuvio
             ? 'Tamil Moviesda and IsaiDub dubbed movies/series with direct streams. Nuvio/Stremio addon protocol.'
             : 'Direct Moviesda/IsaiDub streams on Cinemeta movies and series. One shared domain for all users.',
@@ -1060,7 +1074,7 @@ function buildManifest(flavor = 'stremio') {
         catalogs: CATALOGS,
         resources: [
             { name: 'catalog', types: ['movie', 'series'], idPrefixes: [] },
-            { name: 'meta', types: ['movie', 'series'], idPrefixes: ['moviesda:', 'isaidub:'] },
+            { name: 'meta', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:'] },
             { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:'] }
         ],
         types: ['movie', 'series'],
@@ -1085,7 +1099,8 @@ const handleCatalog = async (args) => {
     try {
         const config = await getGlobalConfig();
         const domain = config.domain;
-        const indexData = await getMovieIndex(domain, config.latestUrl);
+        const dubbedDomain = config.dubbedDomain || DEFAULT_DUBBED_DOMAIN;
+        const indexData = await getMovieIndex(domain, config.latestUrl, dubbedDomain);
         const allMovies = indexData.movies || indexData; // backward compat
         const latestMovies = indexData.latestMovies || [];
         const dubbedMovies = indexData.dubbedMovies || [];
@@ -1101,7 +1116,7 @@ const handleCatalog = async (args) => {
                 });
             } else {
                 // Search in both moviesda and dubbed indexes (default behavior)
-                const moviesdaResults = await searchIndex(query, domain, config.latestUrl);
+                const moviesdaResults = await searchIndex(query, domain, config.latestUrl, dubbedDomain);
                 const dubbedResults = dubbedMovies.filter(m => {
                     const q = query.toLowerCase();
                     return m.name.toLowerCase().includes(q) || m.slug.includes(q.replace(/\s+/g, '-'));
@@ -1132,7 +1147,7 @@ const handleCatalog = async (args) => {
                     id: r.id,
                     type: r.type,
                     name: r.name,
-                    poster: r.poster ? (r.poster.startsWith('http') ? r.poster : `https://${domain}${r.poster}`) : '',
+                    poster: r.poster ? (r.poster.startsWith('http') ? r.poster : `https://${r.id.startsWith('isaidub:') ? dubbedDomain : domain}${r.poster}`) : '',
                     releaseInfo: r.releaseInfo,
                 }))
         };
@@ -1144,10 +1159,15 @@ const handleCatalog = async (args) => {
 
 const handleMeta = async (args) => {
     const { type, id } = args;
-    const domain = await getGlobalDomain();
+    const config = await getGlobalConfig();
+    const domain = config.domain;
+    const dubbedDomain = config.dubbedDomain || DEFAULT_DUBBED_DOMAIN;
     let movieUrl;
     if (id.startsWith('isaidub:')) {
-        movieUrl = id.replace('isaidub:', '');
+        movieUrl = rewriteDubbedUrl(id.replace('isaidub:', ''), dubbedDomain);
+    } else if (/^tt\d+/.test(id)) {
+        movieUrl = await findMoviesdaUrl(type, id, domain, config.latestUrl, dubbedDomain);
+        if (!movieUrl) return { meta: { id, type, name: id } };
     } else {
         movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
     }
@@ -1215,20 +1235,23 @@ const handleStream = async (args) => {
     timing('domain', startedAt);
 
     try {
+        const dubbedDomain = config.dubbedDomain || DEFAULT_DUBBED_DOMAIN;
         let movieUrl;
         const episodeMeta = parseEpisodeVideoId(id);
         if (episodeMeta) {
-            movieUrl = episodeMeta.pageUrl;
+            movieUrl = /isai?dub/i.test(episodeMeta.pageUrl)
+                ? rewriteDubbedUrl(episodeMeta.pageUrl, dubbedDomain)
+                : rewriteMovieUrl(episodeMeta.pageUrl, domain);
         } else if (id.startsWith('tt')) {
             // Cinemeta search result: map its IMDb ID to the matching Moviesda page.
-            movieUrl = await findMoviesdaUrl(type, id, domain, config.latestUrl);
+            movieUrl = await findMoviesdaUrl(type, id, domain, config.latestUrl, dubbedDomain);
             if (!movieUrl) return { streams: [] };
             timing('imdb mapping', startedAt);
         } else if (id.startsWith('moviesda:')) {
             movieUrl = rewriteMovieUrl(id.replace('moviesda:', ''), domain);
         } else if (id.startsWith('isaidub:')) {
-            // Dubbed content from isaidub.green - no rewriting needed
-            movieUrl = id.replace('isaidub:', '');
+            // Dubbed content: rewrite saved links if the owner changed dubbedDomain.
+            movieUrl = rewriteDubbedUrl(id.replace('isaidub:', ''), dubbedDomain);
         } else {
             return { streams: [] };
         }
@@ -1261,7 +1284,7 @@ const handleStream = async (args) => {
     }
 };
 
-module.exports = { getMovieIndex, searchIndex, traverseFolders, rewriteMovieUrl, findMoviesdaUrl, buildManifest, createAddonInterface };
+module.exports = { getMovieIndex, searchIndex, traverseFolders, rewriteMovieUrl, rewriteDubbedUrl, findMoviesdaUrl, buildManifest, createAddonInterface };
 
 // ============ WEB SERVER / INSTALL PAGE ============
 function landingPage(host, manifestUrl, domain, flavor) {
@@ -1298,7 +1321,7 @@ function landingPage(host, manifestUrl, domain, flavor) {
 <div class="card">
   <h1>🎬 Moviesda + IsaiDub</h1>
   <p class="sub">Tamil movies &amp; web series · highest quality first · one shared backend</p>
-  <div class="domain">Shared site domain: <b>${domain}</b></div>
+  <div class="domain">Shared site domains: <b>${domain}</b></div>
   <a class="btn primary" href="${stremioInstallUrl}">Install in Stremio</a>
   <a class="btn secondary" href="${nuvioInstallUrl}">Install in Nuvio</a>
   <p class="sub" style="margin-top:14px">One shared install link for everyone. The domain is updated globally by the addon owner.</p>
@@ -1341,10 +1364,15 @@ if (require.main === module) {
 
     app.get('/', async (req, res) => {
         try {
-            const domain = await getGlobalDomain();
+            const config = await getGlobalConfig();
             const manifestUrl = `${req.protocol}://${req.get('host')}/manifest.json`;
             res.setHeader('content-type', 'text/html; charset=utf-8');
-            res.end(landingPage(req.get('host'), manifestUrl, domain, flavor));
+            res.end(landingPage(
+                req.get('host'),
+                manifestUrl,
+                `${config.domain} + ${config.dubbedDomain || DEFAULT_DUBBED_DOMAIN}`,
+                flavor
+            ));
         } catch (err) {
             res.status(500).send(err.message);
         }
@@ -1359,6 +1387,7 @@ if (require.main === module) {
             flavor,
             version: buildManifest(flavor).version,
             domain: await getGlobalDomain(),
+            dubbedDomain: (await getGlobalConfig()).dubbedDomain,
             configUrl: CONFIG_URL,
             nuvioManifest: '/nuvio/manifest.json',
             stremioManifest: '/stremio/manifest.json'
