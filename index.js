@@ -759,6 +759,25 @@ const STREAM_CACHE_TTL = 1000 * 60 * 2;
 
 // Follow redirects only until response headers arrive. Range GET avoids the
 // CDN 403 that HEAD receives; destroying the stream avoids downloading the file.
+function isPlayableMediaUrl(url, contentType = '') {
+    try {
+        const u = new URL(url);
+        const host = (u.hostname || '').toLowerCase();
+        const path = (u.pathname || '').toLowerCase();
+        const ct = (contentType || '').toLowerCase();
+        // Reject obvious error/doc pages
+        if (host === 'www.fastly.com' || host === 'fastly.com') return false;
+        if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain')) return false;
+        if (ct.includes('video/') || ct.includes('audio/') || ct.includes('application/octet-stream') || ct.includes('binary/octet-stream') || ct.includes('application/vnd.apple.mpegurl')) return true;
+        if (/\.(mp4|m3u8|mkv|webm|mov|avi|ts)(\?|$)/i.test(path + (u.search || ''))) return true;
+        // Some CDNs omit content-type but serve real file URLs on known hosts
+        if (/\b(southbytes|mvbytes|downloadpage|moviespage|onestream|streamcdn)\b/i.test(host) && /\/files?\//i.test(path)) return true;
+        return false;
+    } catch {
+        return false;
+    }
+}
+
 function probeMediaUrl(url) {
     return new Promise((resolve) => {
         let settled = false;
@@ -772,24 +791,23 @@ function probeMediaUrl(url) {
         try {
             request = got.stream(url, {
                 followRedirect: true,
-                timeout: { request: 5000 },
+                timeout: { request: 8000 },
                 retry: { limit: 0 },
                 headers: { 'User-Agent': USER_AGENTS[0], Range: 'bytes=0-0' },
             });
         } catch {
-            return finish({ url, ok: false, contentType: '' });
+            return finish({ url, ok: false, contentType: '', finalUrl: url });
         }
 
         request.on('response', (response) => {
-            finish({
-                url: response.url || url,
-                ok: response.statusCode >= 200 && response.statusCode < 400,
-                contentType: response.headers['content-type'] || '',
-            });
+            const finalUrl = response.url || url;
+            const contentType = response.headers['content-type'] || '';
+            const ok = response.statusCode >= 200 && response.statusCode < 400 && isPlayableMediaUrl(finalUrl, contentType);
+            finish({ url: finalUrl, finalUrl, ok, contentType, statusCode: response.statusCode });
             request.destroy();
         });
-        request.on('error', () => finish({ url, ok: false, contentType: '' }));
-        request.on('end', () => finish({ url, ok: false, contentType: '' }));
+        request.on('error', () => finish({ url, ok: false, contentType: '', finalUrl: url }));
+        request.on('end', () => finish({ url, ok: false, contentType: '', finalUrl: url }));
     });
 }
 
@@ -797,6 +815,11 @@ async function resolveStreamsFromDownloadPage(downloadPageUrl, textHint = '') {
     const url = await getStreamUrl(downloadPageUrl);
     if (!url) return [];
     const label = (textHint || 'Stream').replace(/isaiDub.?io?s*[-:]?s*/gi,'').replace(/Moviesda.?Mobi?s*/gi,'').trim() || 'Stream';
+    // Final safety: never return obvious non-media pages
+    if (!isPlayableMediaUrl(url, '')) {
+        // allow if it looks like a direct file URL even if probe was skipped
+        if (!/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(url) && !/(download|open)\.php\?.*(stream=1|dl=)/i.test(url)) return [];
+    }
     return [{
         url,
         title: label,
@@ -808,28 +831,34 @@ async function getStreamUrl(downloadPageUrl) {
     return cachedRequest(`stream:${downloadPageUrl}`, STREAM_CACHE_TTL, async () => {
         const resolveStartedAt = Date.now();
 
+        const tryCandidate = async (candidate, sourceLabel = 'candidate') => {
+            if (!candidate) return null;
+            const probe = await probeMediaUrl(candidate);
+            if (probe.ok && probe.url) {
+                timing(`stream URL ${downloadPageUrl} (${sourceLabel})`, resolveStartedAt);
+                return probe.url;
+            }
+            return null;
+        };
+
         // Fast path: if the download page links to moviespage.xyz, extract ID
         // and go directly to onestream.today which has <video><source>
         const fastSource = await resolveOnestreamSource(downloadPageUrl);
-        if (fastSource) {
-            const probe = await probeMediaUrl(fastSource);
-            if (probe.ok && probe.url && (probe.contentType.includes('video/') || /\.mp4|\.m3u8/i.test(probe.url))) {
-                timing(`stream URL ${downloadPageUrl}`, resolveStartedAt);
-                return probe.url;
-            }
-        }
+        const fastResolved = await tryCandidate(fastSource, 'onestream');
+        if (fastResolved) return fastResolved;
 
         // Fallback: original chain traversal
         let current = downloadPageUrl;
         let mediaUrl = null;
         const visited = new Set();
+        const candidates = [];
 
         for (let hop = 0; hop < 8; hop++) {
             if (visited.has(current)) break;
             visited.add(current);
 
-            if (/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(current) || /(download|open)\.php\?.*stream=1/i.test(current)) {
-                mediaUrl = current;
+            if (/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(current) || /(download|open)\.php\?.*(stream=1|dl=)/i.test(current)) {
+                candidates.push(current);
                 break;
             }
 
@@ -837,10 +866,17 @@ async function getStreamUrl(downloadPageUrl) {
             const $ = cheerio.load(html);
 
             // Player page: <video><source src="..." type="video/mp4"></video>
-            const source = $('video source[src], source[src]').first().attr('src') || $('video[src]').first().attr('src');
-            if (source) {
-                current = resolveUrl(source, current);
-                continue;
+            const sources = [];
+            $('video source[src], source[src], video[src]').each((_, el) => {
+                const src = $(el).attr('src');
+                if (src) sources.push(resolveUrl(src, current));
+            });
+            for (const src of sources) candidates.push(src);
+            if (sources.length) {
+                for (const src of sources) {
+                    const ok = await tryCandidate(src, 'player-source');
+                    if (ok) return ok;
+                }
             }
 
             // Prefer "Watch Online" / stream links over plain download links
@@ -849,26 +885,42 @@ async function getStreamUrl(downloadPageUrl) {
                 'a[href*="stream/page/"]',
                 'a[href*="downloadpage.xyz/download/page/"]',
                 'a[href*="moviespage.xyz/download/file/"]',
+                'a[href*="southbytes.xyz/open.php"]',
+                'a[href*="mvbytes.xyz/open.php"]',
+                'a[href*="open.php?dl="]'
             ];
             let next = null;
             for (const selector of selectors) {
-                next = $(selector).first().attr('href');
-                if (next) break;
+                const href = $(selector).first().attr('href');
+                if (href) { next = resolveUrl(href, current); break; }
             }
             if (!next) break;
-            current = resolveUrl(next, current);
+            current = next;
         }
 
-        mediaUrl = mediaUrl || current;
+        // Try collected candidates (from chain) before giving up
+        for (const candidate of candidates) {
+            const ok = await tryCandidate(candidate, 'chain');
+            if (ok) return ok;
+        }
+
+        mediaUrl = mediaUrl || candidates[candidates.length - 1] || current;
 
         // Resolve redirects to the final CDN URL. This waits for headers only.
         const probe = await probeMediaUrl(mediaUrl);
-        if (probe.ok && probe.url && (probe.contentType.includes('video/') || /\.mp4|\.m3u8/i.test(probe.url))) {
-            mediaUrl = probe.url;
+        if (probe.ok && probe.url) {
+            timing(`stream URL ${downloadPageUrl}`, resolveStartedAt);
+            return probe.url;
         }
 
-        timing(`stream URL ${downloadPageUrl}`, resolveStartedAt);
-        return mediaUrl;
+        // Last resort: if it still looks like a media URL, return it (better than nothing)
+        if (/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(mediaUrl || '')) {
+            timing(`stream URL ${downloadPageUrl} (unverified)`, resolveStartedAt);
+            return mediaUrl;
+        }
+
+        timing(`stream URL ${downloadPageUrl} (unresolved)`, resolveStartedAt);
+        return null;
     });
 }
 
@@ -886,8 +938,10 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
         if (downloadLinks.length > 0) {
             const groups = await mapLimit(downloadLinks.slice(0, 12), 6, async (dl) => {
                 try {
+                    const url = await getStreamUrl(dl.url);
+                    if (!url) return null;
                     return {
-                        url: await getStreamUrl(dl.url),
+                        url,
                         title: dl.text.replace(/Moviesda\.?Mobi?\s*/gi, '').trim() || 'Stream',
                         quality: parseQualityFromText(dl.text) || parseQualityFromText(pageUrl) || 'HD'
                     };
@@ -895,7 +949,7 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
                     return null;
                 }
             });
-            return groups.filter(Boolean);
+            return groups.filter(g => g && g.url);
         }
 
         // Highest-quality folders first: Stremio shows streams in the order returned.
@@ -920,7 +974,7 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
 const builder = new addonBuilder({
     id: 'org.stremio.moviesda',
     name: 'Moviesda Tamil Movies',
-    version: '2.2.2',
+    version: '2.2.3',
     description: 'Direct Moviesda streams on Cinemeta movies and series. One shared domain for all users.',
     catalogs: [
         { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [] },
