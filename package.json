@@ -1,18 +1,16 @@
 {
-  "name": "moviesda-nuvio-addon",
-  "version": "1.0.0",
-  "description": "Moviesda + IsaiDub addon for Nuvio (Stremio-compatible addon protocol). Local only; not published.",
+  "name": "moviesda-addon",
+  "version": "2.1.1",
+  "description": "Stremio addon that attaches direct Moviesda streams to Cinemeta movie and series results",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
     "dev": "node index.js"
   },
   "keywords": [
-    "nuvio",
     "stremio",
     "addon",
     "moviesda",
-    "isaidub",
     "tamil",
     "movies"
   ],

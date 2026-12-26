@@ -1,10 +1,12 @@
+# One shared codebase/branch (main) deploys both Stremio and Nuvio addons.
+# Both use the same catalog index and same fresh stream URL resolution.
 services:
   - type: web
-    name: moviesda-nuvio-addon
-    runtime: node
+    name: moviesda-stremio-addon
+    env: node
     plan: free
     region: singapore
-    branch: nuvio-addon
+    branch: main
     buildCommand: npm install
     startCommand: node index.js
     healthCheckPath: /health
@@ -12,5 +14,25 @@ services:
     envVars:
       - key: NODE_VERSION
         value: "22"
+      - key: ADDON_FLAVOR
+        value: stremio
+      - key: GLOBAL_CONFIG_URL
+        value: https://raw.githubusercontent.com/tharun-37/moviesda-config/main/config.json
+
+  - type: web
+    name: moviesda-nuvio-addon
+    env: node
+    plan: free
+    region: singapore
+    branch: main
+    buildCommand: npm install
+    startCommand: node index.js
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: ADDON_FLAVOR
+        value: nuvio
       - key: GLOBAL_CONFIG_URL
         value: https://raw.githubusercontent.com/tharun-37/moviesda-config/main/config.json

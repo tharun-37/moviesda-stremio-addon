@@ -1,5 +1,6 @@
 const { addonBuilder } = require('stremio-addon-sdk');
-const got = require('got').default;
+const gotMod = require('got');
+const got = gotMod.default || gotMod;
 const cheerio = require('cheerio');
 const fs = require('fs');
 const path = require('path');
@@ -602,17 +603,12 @@ async function collectSeriesEpisodes(seriesUrl, baseId) {
             title: textHint || `Season ${info.season} Episode ${info.episode}`,
             season: info.season,
             episode: info.episode,
-            released: undefined
         });
     }
 
     const rootLinks = await getFolderLinks(seriesUrl);
-
-    // Moviesda-style: season page directly contains download links
     const rootDownloads = await getDownloadLinks(seriesUrl).catch(() => []);
     for (const dl of rootDownloads) await addEpisodeFromDownloadPage(dl.url, dl.text);
-
-    // Also scan paginated root pages (?page=2..)
     for (let page = 2; page <= 10; page++) {
         const pageUrl = seriesUrl + (seriesUrl.includes('?') ? '&' : '?') + 'page=' + page;
         const dls = await getDownloadLinks(pageUrl).catch(() => []);
@@ -649,7 +645,6 @@ async function collectSeriesEpisodes(seriesUrl, baseId) {
                 episode
             });
         }
-        // paginated episode lists
         for (let page = 2; page <= 10; page++) {
             const pageUrl = preferred.url + (preferred.url.includes('?') ? '&' : '?') + 'page=' + page;
             const pdls = await getDownloadLinks(pageUrl).catch(() => []);
@@ -668,7 +663,6 @@ async function collectSeriesEpisodes(seriesUrl, baseId) {
         }
     }
 
-    // Fallback: if nothing parsed but there are direct downloads, expose as Episode 1..N
     if (!episodes.length && rootDownloads.length) {
         rootDownloads.forEach((dl, idx) => {
             const episode = idx + 1;
@@ -719,50 +713,60 @@ async function getDownloadLinks(pageUrl) {
     });
 }
 
-// Fast path: from a download page, extract the ID and go directly to onestream
+// Fast path: from a download page, find the stable onestream player URL.
 // - moviesda: moviespage.xyz -> play.onestream.today/stream/page/{ID}
 // - isaidub: dubpage.xyz -> dub.onestream.today/stream/video/{ID}
-async function resolveOnestreamSource(downloadPageUrl) {
-    try {
-        const html = await fetchHTML(downloadPageUrl, 8000);
-        const $ = cheerio.load(html);
-        
-        // Check for isaidub (dubpage.xyz) or moviesda (moviespage.xyz)
-        const isIsaidub = downloadPageUrl.includes('isaidub') || html.includes('dubpage.xyz');
-        
-        let onestreamUrl;
-        if (isIsaidub) {
-            // isaidub: look for dubpage.xyz link
-            const dubpageLink = $('a[href*="dubpage.xyz/download/view/"]').first().attr('href');
-            if (!dubpageLink) return null;
-            const idMatch = dubpageLink.match(/\/download\/view\/(\d+)/i);
-            if (!idMatch) return null;
-            const id = idMatch[1];
-            onestreamUrl = `https://dub.onestream.today/stream/video/${id}`;
-        } else {
-            // moviesda: look for moviespage.xyz link
-            const moviespageLink = $('a[href*="download.moviespage.xyz/download/file/"]').first().attr('href');
-            if (!moviespageLink) return null;
-            const idMatch = moviespageLink.match(/\/download\/file\/(\d+)/i);
-            if (!idMatch) return null;
-            const id = idMatch[1];
-            onestreamUrl = `https://play.onestream.today/stream/page/${id}`;
+// The player page generates fresh short-lived signed CDN links (~5 min), so we
+// cache only this stable player URL and re-read the page on every stream request.
+async function resolveOnestreamPageUrl(downloadPageUrl) {
+    return cachedRequest(`onestream:${downloadPageUrl}`, CACHE_TTL, async () => {
+        try {
+            const html = await fetchHTML(downloadPageUrl, 8000);
+            const $ = cheerio.load(html);
+
+            const isIsaidub = downloadPageUrl.includes('isaidub') || html.includes('dubpage.xyz');
+            if (isIsaidub) {
+                const dubpageLink = $('a[href*="dubpage.xyz/download/view/"]').first().attr('href');
+                const idMatch = dubpageLink && dubpageLink.match(/\/download\/view\/(\d+)/i);
+                if (idMatch) return `https://dub.onestream.today/stream/video/${idMatch[1]}`;
+            } else {
+                const moviespageLink = $('a[href*="download.moviespage.xyz/download/file/"]').first().attr('href');
+                const idMatch = moviespageLink && moviespageLink.match(/\/download\/file\/(\d+)/i);
+                if (idMatch) return `https://play.onestream.today/stream/page/${idMatch[1]}`;
+            }
+        } catch {
+            // fall back to normal chain
         }
-        
-        const onestreamHtml = await fetchHTML(onestreamUrl, 8000);
-        const $onestream = cheerio.load(onestreamHtml);
-        const source = $onestream('video source[src]').first().attr('src');
-        if (source) return resolveUrl(source, onestreamUrl);
+        return null;
+    });
+}
+
+async function fetchFreshOnestreamSources(onestreamUrl) {
+    try {
+        // Bypass fetchHTML cache: we need a newly signed media URL every time.
+        const res = await got(onestreamUrl, {
+            headers: { 'User-Agent': USER_AGENTS[0], 'Cache-Control': 'no-cache' },
+            timeout: { request: 10000 },
+            retry: { limit: 1 },
+            cache: false,
+        });
+        const $ = cheerio.load(res.body);
+        const sources = [];
+        $('video source[src], source[src], video[src]').each((_, el) => {
+            const src = $(el).attr('src');
+            if (src) sources.push(resolveUrl(src, onestreamUrl));
+        });
+        return sources;
     } catch {
-        // fall back to normal chain
+        return [];
     }
-    return null;
 }
 
 // Follow the site's link chain to an actual playable media URL:
 // moviesda download page -> download.moviespage.xyz -> movies.downloadpage.xyz
 // -> play.onestream.today -> <video><source src=...> -> direct MP4
-const STREAM_CACHE_TTL = 1000 * 60 * 2;
+// Keep cached stream URLs well inside the CDN's ~5 minute signed-token lifetime.
+const STREAM_CACHE_TTL = 1000 * 30;
 
 // Follow redirects only until response headers arrive. Range GET avoids the
 // CDN 403 that HEAD receives; destroying the stream avoids downloading the file.
@@ -785,150 +789,204 @@ function isPlayableMediaUrl(url, contentType = '') {
     }
 }
 
-function probeMediaUrl(url) {
-    return new Promise((resolve) => {
-        let settled = false;
-        const finish = (result) => {
-            if (settled) return;
-            settled = true;
-            resolve(result);
-        };
+function hasMediaSignature(body) {
+    if (!body || body.length < 8) return false;
+    // MP4 / MOV: "ftyp" box at offset 4
+    if (body.slice(4, 8).toString('ascii') === 'ftyp') return true;
+    // Matroska / WebM
+    if (body[0] === 0x1a && body[1] === 0x45 && body[2] === 0xdf && body[3] === 0xa3) return true;
+    // HLS playlist
+    if (body.slice(0, 7).toString('ascii') === '#EXTM3U') return true;
+    // AVI
+    if (body.slice(0, 4).toString('ascii') === 'RIFF' && body.slice(8, 12).toString('ascii') === 'AVI ') return true;
+    return false;
+}
 
-        let request;
+async function probeMediaUrl(url) {
+    let last = { url, ok: false, contentType: '', finalUrl: url, definitiveBad: false };
+    // CDN edge nodes occasionally return a transient HTML error page; retry once
+    // before concluding a link is bad.
+    for (let attempt = 0; attempt < 2; attempt++) {
         try {
-            request = got.stream(url, {
+            const res = await got(url, {
+                method: 'GET',
                 followRedirect: true,
                 timeout: { request: 8000 },
                 retry: { limit: 0 },
-                headers: { 'User-Agent': USER_AGENTS[0], Range: 'bytes=0-0' },
+                throwHttpErrors: false,
+                decompress: false,
+                responseType: 'buffer',
+                headers: { 'User-Agent': USER_AGENTS[0], Range: 'bytes=0-15' },
             });
+            const finalUrl = res.url || url;
+            const contentType = (res.headers && (res.headers['content-type'] || res.headers['Content-Type'])) || '';
+            const statusCode = res.statusCode;
+            const statusOk = statusCode === 200 || statusCode === 206;
+            const playable = isPlayableMediaUrl(finalUrl, contentType) && hasMediaSignature(res.body);
+            const ok = statusOk && playable;
+            // We got a real response: reject conclusively when it isn't media bytes
+            // (e.g. 302 to Fastly docs HTML, error pages, Cloudflare blocks).
+            const definitiveBad = !ok && statusCode < 500;
+            last = { url: finalUrl, finalUrl, ok, contentType, statusCode, definitiveBad };
+            if (ok || definitiveBad) return last;
         } catch {
-            return finish({ url, ok: false, contentType: '', finalUrl: url });
+            // Network/timeout errors are inconclusive, not proven bad.
+            return last;
         }
+    }
+    return last;
+}
 
-        request.on('response', (response) => {
-            const finalUrl = response.url || url;
-            const contentType = response.headers['content-type'] || '';
-            const ok = response.statusCode >= 200 && response.statusCode < 400 && isPlayableMediaUrl(finalUrl, contentType);
-            finish({ url: finalUrl, finalUrl, ok, contentType, statusCode: response.statusCode });
-            request.destroy();
-        });
-        request.on('error', () => finish({ url, ok: false, contentType: '', finalUrl: url }));
-        request.on('end', () => finish({ url, ok: false, contentType: '', finalUrl: url }));
-    });
+// Provide up to 3 distinct fallback sources (different CDN hosts) so
+// Nuvio/Stremio can try another source if one CDN edge misbehaves.
+async function getStreamUrls(downloadPageUrl) {
+    const onestreamUrl = await resolveOnestreamPageUrl(downloadPageUrl);
+    const results = [];
+    const seen = new Set();
+    if (onestreamUrl) {
+        for (let attempt = 0; attempt < 4 && results.length < 3; attempt++) {
+            const sources = await fetchFreshOnestreamSources(onestreamUrl);
+            for (const src of sources) {
+                if (seen.has(src)) continue;
+                seen.add(src);
+                const probe = await probeMediaUrl(src);
+                if (probe.ok) results.push(src);
+                if (results.length >= 3) break;
+            }
+        }
+    }
+    if (!results.length) {
+        const single = await getStreamUrl(downloadPageUrl);
+        if (single) results.push(single);
+    }
+    return results;
 }
 
 async function resolveStreamsFromDownloadPage(downloadPageUrl, textHint = '') {
-    const url = await getStreamUrl(downloadPageUrl);
-    if (!url) return [];
-    const label = (textHint || 'Stream').replace(/isaiDub.?io?s*[-:]?s*/gi,'').replace(/Moviesda.?Mobi?s*/gi,'').trim() || 'Stream';
-    // Final safety: never return obvious non-media pages
-    if (!isPlayableMediaUrl(url, '')) {
-        // allow if it looks like a direct file URL even if probe was skipped
-        if (!/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(url) && !/(download|open)\.php\?.*(stream=1|dl=)/i.test(url)) return [];
-    }
-    return [{
+    const urls = await getStreamUrls(downloadPageUrl);
+    const label = (textHint || 'Stream').replace(/isaiDub.?io?s*[-:]?s*/gi, '').replace(/Moviesda.?Mobi?s*/gi, '').trim() || 'Stream';
+    const quality = parseQualityFromText(label) || parseQualityFromText(downloadPageUrl) || 'HD';
+    return urls.filter(url =>
+        isPlayableMediaUrl(url, '')
+        || /\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(url)
+        || /(download|open)\.php\?.*(stream=1|dl=)/i.test(url)
+    ).map((url, i) => ({
         url,
-        title: label,
-        quality: parseQualityFromText(label) || parseQualityFromText(downloadPageUrl) || 'HD'
-    }];
+        title: i === 0 ? label : `${label} (Source ${i + 1})`,
+        quality
+    }));
 }
 
 async function getStreamUrl(downloadPageUrl) {
-    return cachedRequest(`stream:${downloadPageUrl}`, STREAM_CACHE_TTL, async () => {
-        const resolveStartedAt = Date.now();
+    const resolveStartedAt = Date.now();
 
-        const tryCandidate = async (candidate, sourceLabel = 'candidate') => {
-            if (!candidate) return null;
-            const probe = await probeMediaUrl(candidate);
-            if (probe.ok && probe.url) {
-                timing(`stream URL ${downloadPageUrl} (${sourceLabel})`, resolveStartedAt);
-                return probe.url;
+    // The CDN issues single-active signed open.*.xyz URLs: asking for a new
+    // token invalidates the previous one. Return the stable open.php redirector
+    // (freshly signed on each player request) instead of a final signed URL,
+    // and verify it multiple times to confirm repeat plays work.
+    const tryCandidate = async (candidate, sourceLabel = 'candidate') => {
+        if (!candidate) return null;
+        const isRedirector = /(download|open)\.php\?.*(stream=1|dl=)/i.test(candidate);
+        const probe = await probeMediaUrl(candidate);
+        if (!probe.ok || !probe.url) return null;
+        for (let check = 0; check < 2; check++) {
+            const recheck = await probeMediaUrl(isRedirector ? candidate : probe.url);
+            if (!recheck.ok) return null;
+        }
+        timing(`stream URL ${downloadPageUrl} (${sourceLabel})`, resolveStartedAt);
+        return isRedirector ? candidate : probe.url;
+    };
+
+    // Fast path: re-read the onestream player page on EVERY request so the
+    // signed CDN token is always fresh (site tokens expire in ~5 minutes).
+    const onestreamUrl = await resolveOnestreamPageUrl(downloadPageUrl);
+    if (onestreamUrl) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const sources = await fetchFreshOnestreamSources(onestreamUrl);
+            for (const src of sources) {
+                const ok = await tryCandidate(src, `onestream-${attempt}`);
+                if (ok) return ok;
             }
-            return null;
-        };
+        }
+    }
 
-        // Fast path: if the download page links to moviespage.xyz, extract ID
-        // and go directly to onestream.today which has <video><source>
-        const fastSource = await resolveOnestreamSource(downloadPageUrl);
-        const fastResolved = await tryCandidate(fastSource, 'onestream');
-        if (fastResolved) return fastResolved;
+    // Fallback: original chain traversal
+    let current = downloadPageUrl;
+    let mediaUrl = null;
+    const visited = new Set();
+    const candidates = [];
 
-        // Fallback: original chain traversal
-        let current = downloadPageUrl;
-        let mediaUrl = null;
-        const visited = new Set();
-        const candidates = [];
+    for (let hop = 0; hop < 8; hop++) {
+        if (visited.has(current)) break;
+        visited.add(current);
 
-        for (let hop = 0; hop < 8; hop++) {
-            if (visited.has(current)) break;
-            visited.add(current);
-
-            if (/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(current) || /(download|open)\.php\?.*(stream=1|dl=)/i.test(current)) {
-                candidates.push(current);
-                break;
-            }
-
-            const html = await fetchHTML(current, 10000);
-            const $ = cheerio.load(html);
-
-            // Player page: <video><source src="..." type="video/mp4"></video>
-            const sources = [];
-            $('video source[src], source[src], video[src]').each((_, el) => {
-                const src = $(el).attr('src');
-                if (src) sources.push(resolveUrl(src, current));
-            });
-            for (const src of sources) candidates.push(src);
-            if (sources.length) {
-                for (const src of sources) {
-                    const ok = await tryCandidate(src, 'player-source');
-                    if (ok) return ok;
-                }
-            }
-
-            // Prefer "Watch Online" / stream links over plain download links
-            const selectors = [
-                'a[href*="onestream.today/stream/page/"]',
-                'a[href*="stream/page/"]',
-                'a[href*="downloadpage.xyz/download/page/"]',
-                'a[href*="moviespage.xyz/download/file/"]',
-                'a[href*="southbytes.xyz/open.php"]',
-                'a[href*="mvbytes.xyz/open.php"]',
-                'a[href*="open.php?dl="]'
-            ];
-            let next = null;
-            for (const selector of selectors) {
-                const href = $(selector).first().attr('href');
-                if (href) { next = resolveUrl(href, current); break; }
-            }
-            if (!next) break;
-            current = next;
+        if (/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(current) || /(download|open)\.php\?.*(stream=1|dl=)/i.test(current)) {
+            candidates.push(current);
+            break;
         }
 
-        // Try collected candidates (from chain) before giving up
-        for (const candidate of candidates) {
-            const ok = await tryCandidate(candidate, 'chain');
-            if (ok) return ok;
+        const html = await fetchHTML(current, 10000);
+        const $ = cheerio.load(html);
+
+        // Player page: <video><source src="..." type="video/mp4"></video>
+        const sources = [];
+        $('video source[src], source[src], video[src]').each((_, el) => {
+            const src = $(el).attr('src');
+            if (src) sources.push(resolveUrl(src, current));
+        });
+        for (const src of sources) candidates.push(src);
+        if (sources.length) {
+            for (const src of sources) {
+                const ok = await tryCandidate(src, 'player-source');
+                if (ok) return ok;
+            }
         }
 
-        mediaUrl = mediaUrl || candidates[candidates.length - 1] || current;
-
-        // Resolve redirects to the final CDN URL. This waits for headers only.
-        const probe = await probeMediaUrl(mediaUrl);
-        if (probe.ok && probe.url) {
-            timing(`stream URL ${downloadPageUrl}`, resolveStartedAt);
-            return probe.url;
+        // Prefer "Watch Online" / stream links over plain download links
+        const selectors = [
+            'a[href*="onestream.today/stream/page/"]',
+            'a[href*="stream/page/"]',
+            'a[href*="downloadpage.xyz/download/page/"]',
+            'a[href*="moviespage.xyz/download/file/"]',
+            'a[href*="southbytes.xyz/open.php"]',
+            'a[href*="mvbytes.xyz/open.php"]',
+            'a[href*="open.php?dl="]'
+        ];
+        let next = null;
+        for (const selector of selectors) {
+            const href = $(selector).first().attr('href');
+            if (href) { next = resolveUrl(href, current); break; }
         }
+        if (!next) break;
+        current = next;
+    }
 
-        // Last resort: if it still looks like a media URL, return it (better than nothing)
-        if (/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(mediaUrl || '')) {
-            timing(`stream URL ${downloadPageUrl} (unverified)`, resolveStartedAt);
-            return mediaUrl;
-        }
+    // Try collected candidates (from chain) before giving up
+    for (const candidate of candidates) {
+        const ok = await tryCandidate(candidate, 'chain');
+        if (ok) return ok;
+    }
 
+    mediaUrl = mediaUrl || candidates[candidates.length - 1] || current;
+
+    // Last resort only when probe was inconclusive (network error/timeout).
+    // Never return a URL we positively identified as non-media (e.g. Fastly docs).
+    if (mediaUrl && !/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(mediaUrl || '') && !/(download|open)\.php\?.*(stream=1|dl=)/i.test(mediaUrl)) {
         timing(`stream URL ${downloadPageUrl} (unresolved)`, resolveStartedAt);
         return null;
-    });
+    }
+    const probe = await probeMediaUrl(mediaUrl);
+    if (probe.ok && probe.url) {
+        timing(`stream URL ${downloadPageUrl}`, resolveStartedAt);
+        return probe.url;
+    }
+    if (!probe.definitiveBad && /\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(mediaUrl || '')) {
+        timing(`stream URL ${downloadPageUrl} (unverified)`, resolveStartedAt);
+        return mediaUrl;
+    }
+
+    timing(`stream URL ${downloadPageUrl} (unresolved)`, resolveStartedAt);
+    return null;
 }
 
 async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
@@ -937,7 +995,8 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
     return cachedRequest(`streams:${pageUrl}`, STREAM_CACHE_TTL, async () => {
         const traversalStartedAt = Date.now();
         if (pageUrl.includes('/download/')) {
-            return [{ url: await getStreamUrl(pageUrl), title: 'Stream', quality: 'HD' }];
+            const urls = await getStreamUrls(pageUrl);
+            return urls.map((url, i) => ({ url, title: i === 0 ? 'Stream' : `Stream (Source ${i + 1})`, quality: 'HD' }));
         }
 
         const downloadLinks = await getDownloadLinks(pageUrl);
@@ -945,18 +1004,15 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
         if (downloadLinks.length > 0) {
             const groups = await mapLimit(downloadLinks.slice(0, 12), 6, async (dl) => {
                 try {
-                    const url = await getStreamUrl(dl.url);
-                    if (!url) return null;
-                    return {
-                        url,
-                        title: dl.text.replace(/Moviesda\.?Mobi?\s*/gi, '').trim() || 'Stream',
-                        quality: parseQualityFromText(dl.text) || parseQualityFromText(pageUrl) || 'HD'
-                    };
+                    const urls = await getStreamUrls(dl.url);
+                    const title = dl.text.replace(/Moviesda\.?Mobi?\s*/gi, '').trim() || 'Stream';
+                    const quality = parseQualityFromText(dl.text) || parseQualityFromText(pageUrl) || 'HD';
+                    return urls.map((url, i) => ({ url, title: i === 0 ? title : `${title} (Source ${i + 1})`, quality }));
                 } catch {
-                    return null;
+                    return [];
                 }
             });
-            return groups.filter(g => g && g.url);
+            return groups.flat().filter(g => g && g.url);
         }
 
         // Highest-quality folders first: Stremio shows streams in the order returned.
@@ -977,37 +1033,53 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
     });
 }
 
-// ============ STREMIO ADDON ============
-const builder = new addonBuilder({
-    id: 'org.moviesda.nuvio.addon',
-    name: 'Moviesda + IsaiDub (Nuvio)',
-    version: '1.0.2',
-    description: 'Tamil Moviesda and IsaiDub dubbed movies/series with direct streams. Nuvio/Stremio addon protocol.',
-    logo: 'https://moviesda-stremio-addon.onrender.com/logo.png',
-    catalogs: [
-        { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [{ name: 'skip' }] },
-        { type: 'series', id: 'moviesda-latest-series', name: 'Moviesda Latest Series', extra: [{ name: 'skip' }] },
-        { type: 'movie', id: 'moviesda-search', name: 'Moviesda Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] },
-        { type: 'series', id: 'moviesda-series-search', name: 'Moviesda Series Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] },
-        { type: 'movie', id: 'dubbed-latest', name: 'IsaiDub Movies', extra: [{ name: 'skip' }] },
-        { type: 'series', id: 'dubbed-latest-series', name: 'IsaiDub Series', extra: [{ name: 'skip' }] },
-        { type: 'movie', id: 'dubbed-search', name: 'IsaiDub Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] },
-        { type: 'series', id: 'dubbed-series-search', name: 'IsaiDub Series Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] }
-    ],
-    resources: [
-        { name: 'catalog', types: ['movie', 'series'], idPrefixes: [] },
-        { name: 'meta', types: ['movie', 'series'], idPrefixes: ['moviesda:', 'isaidub:'] },
-        { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:'] }
-    ],
-    types: ['movie', 'series'],
-    idPrefixes: ['moviesda:', 'isaidub:'],
-    behaviorHints: { configurable: false, configurationRequired: false }
-});
+// ============ SHARED ADDON (Stremio + Nuvio) ============
+// Both apps share the exact same handlers, caches and stream resolution.
+// Only the manifest identity differs; Nuvio is also served under /nuvio/*.
+const CATALOGS = [
+    { type: 'movie', id: 'moviesda-latest', name: 'Moviesda Latest Movies', extra: [{ name: 'skip' }] },
+    { type: 'series', id: 'moviesda-latest-series', name: 'Moviesda Latest Series', extra: [{ name: 'skip' }] },
+    { type: 'movie', id: 'moviesda-search', name: 'Moviesda Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] },
+    { type: 'series', id: 'moviesda-series-search', name: 'Moviesda Series Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] },
+    { type: 'movie', id: 'dubbed-latest', name: 'IsaiDub Movies', extra: [{ name: 'skip' }] },
+    { type: 'series', id: 'dubbed-latest-series', name: 'IsaiDub Series', extra: [{ name: 'skip' }] },
+    { type: 'movie', id: 'dubbed-search', name: 'IsaiDub Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] },
+    { type: 'series', id: 'dubbed-series-search', name: 'IsaiDub Series Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] }
+];
 
-builder.defineCatalogHandler(async (args) => {
+function buildManifest(flavor = 'stremio') {
+    const isNuvio = flavor === 'nuvio';
+    return {
+        id: isNuvio ? 'org.moviesda.nuvio.addon' : 'org.stremio.moviesda',
+        name: isNuvio ? 'Moviesda + IsaiDub (Nuvio)' : 'Moviesda Tamil Movies',
+        version: isNuvio ? '1.1.0' : '2.3.0',
+        description: isNuvio
+            ? 'Tamil Moviesda and IsaiDub dubbed movies/series with direct streams. Nuvio/Stremio addon protocol.'
+            : 'Direct Moviesda/IsaiDub streams on Cinemeta movies and series. One shared domain for all users.',
+        ...(isNuvio ? { logo: 'https://moviesda-stremio-addon.onrender.com/logo.png' } : {}),
+        catalogs: CATALOGS,
+        resources: [
+            { name: 'catalog', types: ['movie', 'series'], idPrefixes: [] },
+            { name: 'meta', types: ['movie', 'series'], idPrefixes: ['moviesda:', 'isaidub:'] },
+            { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:'] }
+        ],
+        types: ['movie', 'series'],
+        idPrefixes: ['moviesda:', 'isaidub:'],
+        ...(isNuvio ? { behaviorHints: { configurable: false, configurationRequired: false } } : {})
+    };
+}
+
+function createAddonInterface(flavor = 'stremio') {
+    const builder = new addonBuilder(buildManifest(flavor));
+    builder.defineCatalogHandler(handleCatalog);
+    builder.defineMetaHandler(handleMeta);
+    builder.defineStreamHandler(handleStream);
+    return builder.getInterface();
+}
+
+const handleCatalog = async (args) => {
     const { type, id, extra } = args;
     const query = extra && extra.search;
-    const skip = parseInt(extra && extra.skip, 10) || 0;
     console.log('CATALOG args:', JSON.stringify({ type, id, extra }));
 
     try {
@@ -1051,10 +1123,10 @@ builder.defineCatalogHandler(async (args) => {
             results = [...allMovies].reverse();
         }
 
-        let filtered = results.filter(r => !type || r.type === type);
-        if (skip > 0) filtered = filtered.slice(skip);
+        const skip = parseInt(extra && extra.skip, 10) || 0;
+        const filtered = results.filter(r => !type || r.type === type);
         return {
-            metas: filtered
+            metas: (skip > 0 ? filtered.slice(skip) : filtered)
                 .slice(0, 100)
                 .map(r => ({
                     id: r.id,
@@ -1068,9 +1140,9 @@ builder.defineCatalogHandler(async (args) => {
         console.error('Catalog error:', err.message);
         return { metas: [] };
     }
-});
+};
 
-builder.defineMetaHandler(async (args) => {
+const handleMeta = async (args) => {
     const { type, id } = args;
     const domain = await getGlobalDomain();
     let movieUrl;
@@ -1116,9 +1188,7 @@ builder.defineMetaHandler(async (args) => {
 
         const cleanTitle = title.replace(/\(\d{4}\)/, '').replace(/\s*(Tamil|Web Series|Movie|Full Movie Download).*$/i, '').trim();
 
-        const posterUrl = poster
-            ? (poster.startsWith('http') ? poster : resolveUrl(poster, movieUrl))
-            : '';
+        const posterUrl = poster ? (poster.startsWith('http') ? poster : resolveUrl(poster, movieUrl)) : '';
         const meta = {
             id, type,
             name: cleanTitle || 'Unknown',
@@ -1135,9 +1205,9 @@ builder.defineMetaHandler(async (args) => {
     } catch (err) {
         return { meta: { id, type, name: id.split('/').filter(Boolean).pop() || 'Movie' } };
     }
-});
+};
 
-builder.defineStreamHandler(async (args) => {
+const handleStream = async (args) => {
     const startedAt = Date.now();
     const { type, id } = args;
     const config = await getGlobalConfig();
@@ -1146,7 +1216,7 @@ builder.defineStreamHandler(async (args) => {
 
     try {
         let movieUrl;
-        let episodeMeta = parseEpisodeVideoId(id);
+        const episodeMeta = parseEpisodeVideoId(id);
         if (episodeMeta) {
             movieUrl = episodeMeta.pageUrl;
         } else if (id.startsWith('tt')) {
@@ -1189,19 +1259,21 @@ builder.defineStreamHandler(async (args) => {
         console.error('Stream error:', err.message);
         return { streams: [] };
     }
-});
+};
 
-module.exports = { getMovieIndex, searchIndex, traverseFolders, rewriteMovieUrl, findMoviesdaUrl };
+module.exports = { getMovieIndex, searchIndex, traverseFolders, rewriteMovieUrl, findMoviesdaUrl, buildManifest, createAddonInterface };
 
 // ============ WEB SERVER / INSTALL PAGE ============
-function landingPage(host, manifestUrl, domain) {
-    const installUrl = `nuvio://${host}/manifest.json`;
+function landingPage(host, manifestUrl, domain, flavor) {
+    const isNuvio = flavor === 'nuvio';
+    const stremioInstallUrl = `stremio://${host}${isNuvio ? '/stremio/manifest.json' : '/manifest.json'}`;
+    const nuvioInstallUrl = `nuvio://${host}${isNuvio ? '/manifest.json' : '/nuvio/manifest.json'}`;
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Moviesda + IsaiDub for Nuvio</title>
+<title>Moviesda + IsaiDub for Stremio &amp; Nuvio</title>
 <style>
   * { box-sizing: border-box; }
   body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
@@ -1209,7 +1281,7 @@ function landingPage(host, manifestUrl, domain) {
          background: radial-gradient(circle at 20% 20%, #24304d, #0e1117 60%); }
   .card { width:min(560px,92vw); padding:36px; border-radius:18px; text-align:center;
           background:#181c25; box-shadow:0 20px 60px #0008; border:1px solid #ffffff14; }
-  h1 { margin:0 0 6px; font-size:30px; }
+  h1 { margin:0 0 6px; font-size:28px; }
   .sub { margin:0 0 24px; color:#9aa4b8; font-size:14px; }
   .domain { background:#0d1016; border:1px solid #ffffff18; border-radius:10px;
             padding:12px 16px; margin:18px 0 26px; font-size:14px; }
@@ -1217,17 +1289,19 @@ function landingPage(host, manifestUrl, domain) {
   a.btn { display:block; width:100%; padding:15px; margin:10px 0; border-radius:10px;
           text-decoration:none; font-weight:700; font-size:16px; }
   .primary { background:#8a5aab; color:#fff; }
+  .secondary { background:#2d3342; color:#eef0f4; border:1px solid #ffffff20; }
   .manifest { margin-top:22px; font-size:12px; color:#788298; word-break:break-all; }
   .manifest code { color:#a9b6cf; }
 </style>
 </head>
 <body>
 <div class="card">
-  <h1>Moviesda + IsaiDub for Nuvio</h1>
-  <p class="sub">Tamil movies &amp; dubbed series · highest quality first</p>
+  <h1>🎬 Moviesda + IsaiDub</h1>
+  <p class="sub">Tamil movies &amp; web series · highest quality first · one shared backend</p>
   <div class="domain">Shared site domain: <b>${domain}</b></div>
-  <a class="btn primary" href="${installUrl}">Install in Nuvio</a>
-  <p class="sub" style="margin-top:14px">Local Nuvio build. One shared install link; the domain is updated globally by the addon owner.</p>
+  <a class="btn primary" href="${stremioInstallUrl}">Install in Stremio</a>
+  <a class="btn secondary" href="${nuvioInstallUrl}">Install in Nuvio</a>
+  <p class="sub" style="margin-top:14px">One shared install link for everyone. The domain is updated globally by the addon owner.</p>
   <p class="manifest">Direct addon URL:<br><code>${manifestUrl}</code></p>
 </div>
 </body>
@@ -1235,28 +1309,42 @@ function landingPage(host, manifestUrl, domain) {
 }
 
 if (require.main === module) {
-    const addonInterface = builder.getInterface();
+    // Render sets RENDER_SERVICE_NAME; also allow explicit ADDON_FLAVOR override.
+    const flavor = process.env.ADDON_FLAVOR
+        || (process.env.RENDER_SERVICE_NAME === 'moviesda-nuvio-addon' ? 'nuvio' : 'stremio');
+    const rootInterface = createAddonInterface(flavor);
+    const nuvioInterface = createAddonInterface('nuvio');
+    const stremioInterface = createAddonInterface('stremio');
+
     const app = express();
     app.set('trust proxy', true);
 
-    // Nuvio expects CORS and Cache-Control on every response.
+    // Nuvio expects CORS and Cache-Control on every response; harmless for Stremio too.
     app.use((req, res, next) => {
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-        res.setHeader('Cache-Control', 'public, max-age=300');
+        if (req.path.startsWith('/stream/')) {
+            res.setHeader('Cache-Control', 'public, max-age=30');
+        } else {
+            res.setHeader('Cache-Control', 'public, max-age=300');
+        }
         if (req.method === 'OPTIONS') return res.sendStatus(204);
         next();
     });
 
-    app.use(getRouter(addonInterface));
+    // Nuvio alias under /nuvio/* shares the exact same handlers and caches.
+    app.use('/nuvio', getRouter(nuvioInterface));
+    // Also expose /stremio/* when the root service is in Nuvio mode.
+    app.use('/stremio', getRouter(stremioInterface));
+    app.use('/', getRouter(rootInterface));
 
     app.get('/', async (req, res) => {
         try {
             const domain = await getGlobalDomain();
             const manifestUrl = `${req.protocol}://${req.get('host')}/manifest.json`;
             res.setHeader('content-type', 'text/html; charset=utf-8');
-            res.end(landingPage(req.get('host'), manifestUrl, domain));
+            res.end(landingPage(req.get('host'), manifestUrl, domain, flavor));
         } catch (err) {
             res.status(500).send(err.message);
         }
@@ -1266,17 +1354,27 @@ if (require.main === module) {
     app.get('/configure', (req, res) => res.redirect('/'));
 
     app.get('/health', async (req, res) => {
-        res.json({ ok: true, domain: await getGlobalDomain(), configUrl: CONFIG_URL });
+        res.json({
+            ok: true,
+            flavor,
+            version: buildManifest(flavor).version,
+            domain: await getGlobalDomain(),
+            configUrl: CONFIG_URL,
+            nuvioManifest: '/nuvio/manifest.json',
+            stremioManifest: '/stremio/manifest.json'
+        });
     });
 
     scheduleAutoRefresh();
     // Warm catalog cache in background so first live users get fresh data.
     refreshCatalogCaches('startup').catch(() => {});
-    const port = process.env.PORT || 7101;
+    const port = process.env.PORT || 7000;
     app.listen(port, () => {
-        console.log(`Moviesda Nuvio Addon v1 listening on port ${port}`);
-        console.log(`Install page:  http://localhost:${port}/`);
-        console.log(`Manifest:      http://localhost:${port}/manifest.json`);
-        console.log(`Global config: ${CONFIG_URL}`);
+        console.log(`Moviesda Shared Addon (${flavor} v${buildManifest(flavor).version}) listening on port ${port}`);
+        console.log(`Install page:       http://localhost:${port}/`);
+        console.log(`Root manifest:      http://localhost:${port}/manifest.json`);
+        console.log(`Nuvio manifest:     http://localhost:${port}/nuvio/manifest.json`);
+        console.log(`Stremio manifest:   http://localhost:${port}/stremio/manifest.json`);
+        console.log(`Global config:      ${CONFIG_URL}`);
     });
 }
