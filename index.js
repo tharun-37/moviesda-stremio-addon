@@ -728,7 +728,7 @@ async function getDownloadLinks(pageUrl) {
 }
 
 // Fast path: from a download page, find the stable onestream player URL.
-// - moviesda: moviespage.xyz -> play.onestream.today/stream/page/{ID}
+// - moviesda: view.kollyview.xyz/open/file/{ID} or moviespage.xyz -> play.onestream.today/stream/page/{ID}
 // - isaidub: dubpage.xyz -> dub.onestream.today/stream/video/{ID}
 // The player page generates fresh short-lived signed CDN links (~5 min), so we
 // cache only this stable player URL and re-read the page on every stream request.
@@ -744,8 +744,14 @@ async function resolveOnestreamPageUrl(downloadPageUrl) {
                 const idMatch = dubpageLink && dubpageLink.match(/\/download\/view\/(\d+)/i);
                 if (idMatch) return `https://dub.onestream.today/stream/video/${idMatch[1]}`;
             } else {
-                const moviespageLink = $('a[href*="download.moviespage.xyz/download/file/"]').first().attr('href');
-                const idMatch = moviespageLink && moviespageLink.match(/\/download\/file\/(\d+)/i);
+                // Direct link when already present, otherwise the current
+                // kollyview.xyz gate or the older moviespage/downloadpage gate.
+                const direct = $('a[href*="onestream.today/stream/page/"]').first().attr('href');
+                let idMatch = direct && direct.match(/\/stream\/page\/(\d+)/i);
+                if (!idMatch) {
+                    const gateLink = $('a[href*="view.kollyview.xyz/open/file/"], a[href*="download.moviespage.xyz/download/file/"], a[href*="downloadpage.xyz/download/page/"]').first().attr('href');
+                    idMatch = gateLink && gateLink.match(/\/(?:file|page)\/(\d+)/i);
+                }
                 if (idMatch) return `https://play.onestream.today/stream/page/${idMatch[1]}`;
             }
         } catch {
@@ -760,7 +766,7 @@ async function fetchFreshOnestreamSources(onestreamUrl) {
         // Bypass fetchHTML cache: we need a newly signed media URL every time.
         const res = await got(onestreamUrl, {
             headers: { 'User-Agent': USER_AGENTS[0], 'Cache-Control': 'no-cache' },
-            timeout: { request: 10000 },
+            timeout: { request: 15000 },
             retry: { limit: 1 },
             cache: false,
         });
@@ -825,7 +831,7 @@ async function probeMediaUrl(url) {
             const res = await got(url, {
                 method: 'GET',
                 followRedirect: true,
-                timeout: { request: 8000 },
+                timeout: { request: 15000 },
                 retry: { limit: 0 },
                 throwHttpErrors: false,
                 decompress: false,
@@ -961,6 +967,7 @@ async function getStreamUrl(downloadPageUrl) {
             'a[href*="onestream.today/stream/page/"]',
             'a[href*="stream/page/"]',
             'a[href*="downloadpage.xyz/download/page/"]',
+            'a[href*="view.kollyview.xyz/open/file/"]',
             'a[href*="moviespage.xyz/download/file/"]',
             'a[href*="southbytes.xyz/open.php"]',
             'a[href*="mvbytes.xyz/open.php"]',
@@ -1066,7 +1073,7 @@ function buildManifest(flavor = 'stremio') {
     return {
         id: isNuvio ? 'org.moviesda.nuvio.addon' : 'org.stremio.moviesda',
         name: isNuvio ? 'Moviesda + IsaiDub (Nuvio)' : 'Moviesda Tamil Movies',
-        version: isNuvio ? '1.1.1' : '2.3.1',
+        version: isNuvio ? '1.1.2' : '2.3.2',
         description: isNuvio
             ? 'Tamil Moviesda and IsaiDub dubbed movies/series with direct streams. Nuvio/Stremio addon protocol.'
             : 'Direct Moviesda/IsaiDub streams on Cinemeta movies and series. One shared domain for all users.',
