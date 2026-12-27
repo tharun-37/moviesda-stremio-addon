@@ -4,6 +4,7 @@ const got = gotMod.default || gotMod;
 const cheerio = require('cheerio');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const express = require('express');
 const getRouter = require('stremio-addon-sdk/src/getRouter');
 const { getGlobalDomain, getGlobalConfig, CONFIG_URL, DEFAULT_DUBBED_DOMAIN } = require('./globalConfig');
@@ -102,6 +103,227 @@ function rewriteDubbedUrl(rawUrl, targetDomain) {
         }
     } catch { /* not a full URL - leave it alone */ }
     return rawUrl;
+}
+
+// ============ MEDIA PROXY (fixes ~5 min upstream token expiry) ============
+// Upstream CDN links (open.php?dl=... and final ?htag=... URLs) expire after
+// ~5 minutes, which cuts off long movies mid-play. The addon gives players a
+// stable /media/... URL and re-mints a fresh upstream token on every Range
+// request, piping bytes through without buffering.
+const PROXY_SECRET = process.env.MEDIA_PROXY_SECRET || 'moviesda-shared-media-proxy-v1';
+
+function getPublicBaseUrl() {
+    return (process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_BASE_URL
+        || `http://localhost:${process.env.PORT || 7000}`).replace(/\/+$/, '');
+}
+
+function encodeMediaKey(target) {
+    const payload = Buffer.from(target, 'utf8').toString('base64url');
+    const sig = crypto.createHmac('sha256', PROXY_SECRET).update(payload).digest('base64url').slice(0, 16);
+    return `${payload}.${sig}`;
+}
+
+function decodeMediaKey(key) {
+    try {
+        const [payload, sig] = String(key || '').split('.');
+        if (!payload || !sig) return null;
+        const expected = crypto.createHmac('sha256', PROXY_SECRET).update(payload).digest('base64url').slice(0, 16);
+        if (sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+        const target = Buffer.from(payload, 'base64url').toString('utf8');
+        // Only allow stable player/gate URLs we generate ourselves.
+        if (!/^https:\/\/(play|dub)\.onestream\.today\/stream\/(page|video)\/\d+\/?$/i.test(target)
+            && !/^https:\/\/[a-z0-9.-]*(moviesda|isai?dub)[a-z0-9.-]*\//i.test(target)) return null;
+        return target;
+    } catch { return null; }
+}
+
+function makeProxyUrl(target, sourceIndex = 0) {
+    return `${getPublicBaseUrl()}/media/${encodeMediaKey(target)}/${sourceIndex}`;
+}
+
+async function getProxySources(target, force = false) {
+    if (/^https:\/\/(play|dub)\.onestream\.today\/stream\//i.test(target)) {
+        return fetchFreshOnestreamSources(target);
+    }
+    const onestreamUrl = await resolveOnestreamPageUrl(target, force);
+    return onestreamUrl ? fetchFreshOnestreamSources(onestreamUrl) : [];
+}
+
+function isBadUpstreamResponse(r) {
+    const ct = String(r.headers['content-type'] || '').toLowerCase();
+    const finalHost = r.url ? (() => { try { return new URL(r.url).hostname.toLowerCase(); } catch { return ''; } })() : '';
+    return (r.statusCode !== 200 && r.statusCode !== 206)
+        || ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain')
+        || finalHost === 'www.fastly.com' || finalHost === 'fastly.com';
+}
+
+function rotateSources(sources, idx) {
+    if (!sources.length) return sources;
+    const rot = idx % sources.length;
+    return [...sources.slice(rot), ...sources.slice(0, rot)];
+}
+
+// Streams the requested byte range from freshly minted upstream URLs. If the
+// CDN drops the connection or its ~5 min token expires mid-transfer, we re-mint
+// a new signed URL and resume from the exact byte offset already sent, so the
+// player sees one uninterrupted response.
+function pipeUpstreamMedia(target, req, res, isHead, idx = 0) {
+    return new Promise((resolve) => {
+        const rangeHeader = String(req.headers.range || '').trim();
+        const m = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader);
+        const suffix = /^bytes=-(\d+)$/.exec(rangeHeader);
+        let start = m ? Number(m[1]) : (suffix ? null : 0);
+        let fixedEnd = m && m[2] ? Number(m[2]) : null;
+        const isRange = Boolean(rangeHeader);
+        let total = null;
+        let sent = 0;
+        let skipped = 0;
+        let headersSent = false;
+        let finished = false;
+        let attempts = 0;
+        let currentUpstream = null;
+        const MAX_ATTEMPTS = 12;
+
+        const finish = (ok) => { if (!finished) { finished = true; resolve(ok); } };
+        const expectedBytes = () => {
+            if (start === null) return Infinity;
+            if (fixedEnd !== null) return fixedEnd - start + 1;
+            return total !== null ? total - start : Infinity;
+        };
+        const sendHeaders = (r) => {
+            const cr = r.headers['content-range'];
+            if (cr) {
+                const cm = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(String(cr).trim());
+                if (cm) {
+                    if (start === null) start = Number(cm[1]);
+                    if (suffix && fixedEnd === null && sent === 0) fixedEnd = Number(cm[2]);
+                    if (total === null && cm[3] !== '*') total = Number(cm[3]);
+                }
+            }
+            if (!total && r.statusCode === 200 && r.headers['content-length']) {
+                total = Number(r.headers['content-length']);
+            }
+            res.status(isRange ? 206 : 200);
+            res.setHeader('Content-Type', r.headers['content-type'] || 'video/mp4');
+            res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('Access-Control-Allow-Origin', '*');
+            res.setHeader('Accept-Ranges', 'bytes');
+            if (isRange) {
+                const clientEnd = fixedEnd !== null
+                    ? (total !== null ? Math.min(fixedEnd, total - 1) : fixedEnd)
+                    : (total !== null ? total - 1 : null);
+                if (clientEnd !== null) {
+                    res.setHeader('Content-Range', `bytes ${start}-${clientEnd}/${total !== null ? total : '*'}`);
+                    res.setHeader('Content-Length', clientEnd - start + 1);
+                } else if (r.statusCode === 206 && r.headers['content-length']) {
+                    res.setHeader('Content-Length', r.headers['content-length']);
+                }
+            } else if (total !== null) {
+                res.setHeader('Content-Length', total);
+            }
+            headersSent = true;
+        };
+
+        res.on('close', () => { if (!res.writableEnded) finish(false); });
+        res.on('drain', () => { if (currentUpstream) currentUpstream.resume(); });
+
+        const openOne = (src) => new Promise((out) => {
+            let settled = false;
+            let ended = false;
+            const done = (v) => { if (!settled) { settled = true; if (currentUpstream === upstream) currentUpstream = null; out(v); } };
+            const headers = { 'User-Agent': USER_AGENTS[0] };
+            if (!isHead) {
+                headers.Range = (start === null && suffix)
+                    ? rangeHeader
+                    : `bytes=${start + sent}-${fixedEnd !== null ? fixedEnd : ''}`;
+            }
+            const upstream = got.stream(src, {
+                method: isHead ? 'HEAD' : 'GET',
+                headers,
+                followRedirect: true,
+                retry: { limit: 0 },
+                throwHttpErrors: false,
+                decompress: false,
+                timeout: { response: 25000 },
+            });
+            currentUpstream = upstream;
+            upstream.on('error', () => done(finished ? 'closed' : 'ok'));
+            if (isHead) {
+                upstream.on('response', (r) => {
+                    if (isBadUpstreamResponse(r)) { upstream.destroy(); return done('bad'); }
+                    sendHeaders(r);
+                    res.end();
+                    upstream.destroy();
+                    done('complete');
+                });
+                return;
+            }
+            upstream.on('response', (r) => {
+                if (finished) { upstream.destroy(); return done('closed'); }
+                if (isBadUpstreamResponse(r)) { upstream.destroy(); return done('bad'); }
+                if (!headersSent) sendHeaders(r);
+                // Some CDNs ignore Range and send from byte 0: align to start.
+                const ignoreRange = r.statusCode === 200 && start > 0 && skipped < start;
+                upstream.on('data', (chunk) => {
+                    if (ended || finished) { upstream.destroy(); return; }
+                    let buf = chunk;
+                    if (ignoreRange && skipped < start) {
+                        const need = start - skipped;
+                        if (buf.length <= need) { skipped += buf.length; return; }
+                        buf = buf.slice(need);
+                        skipped = start;
+                    }
+                    const remaining = expectedBytes() - sent;
+                    if (buf.length > remaining) buf = buf.slice(0, Math.max(0, remaining));
+                    if (buf.length) {
+                        sent += buf.length;
+                        if (!res.write(buf)) upstream.pause();
+                    }
+                    if (sent >= expectedBytes()) {
+                        ended = true;
+                        upstream.destroy();
+                        res.end();
+                        done('complete');
+                    }
+                });
+                upstream.on('end', () => {
+                    if (ended || finished) return done(ended ? 'complete' : 'closed');
+                    if (sent >= expectedBytes() || (total === null && fixedEnd === null)) {
+                        ended = true;
+                        res.end();
+                        done('complete');
+                    } else {
+                        done('ok'); // truncated by CDN -> resume with fresh token
+                    }
+                });
+            });
+        });
+
+        const run = async () => {
+            while (!finished && attempts < MAX_ATTEMPTS) {
+                attempts++;
+                const sources = await getProxySources(target, attempts >= 3);
+                if (!sources.length) break;
+                for (const src of rotateSources(sources, idx)) {
+                    if (finished) break;
+                    const outcome = await openOne(src);
+                    if (outcome === 'complete') { finish(true); return; }
+                    if (outcome === 'closed') { finish(false); return; }
+                    if (outcome === 'ok') break; // re-mint and continue from `sent`
+                }
+            }
+            if (!finished) {
+                if (!res.headersSent) res.status(502).end('upstream unavailable');
+                else res.destroy();
+                finish(false);
+            }
+        };
+        run().catch(() => {
+            if (!res.headersSent) res.status(502).end('upstream error');
+            else res.destroy();
+            finish(false);
+        });
+    });
 }
 
 function resolveUrl(href, baseUrl) {
@@ -732,8 +954,8 @@ async function getDownloadLinks(pageUrl) {
 // - isaidub: dubpage.xyz -> dub.onestream.today/stream/video/{ID}
 // The player page generates fresh short-lived signed CDN links (~5 min), so we
 // cache only this stable player URL and re-read the page on every stream request.
-async function resolveOnestreamPageUrl(downloadPageUrl) {
-    return cachedRequest(`onestream:${downloadPageUrl}`, CACHE_TTL, async () => {
+async function resolveOnestreamPageUrl(downloadPageUrl, force = false) {
+    const resolve = async () => {
         try {
             const html = await fetchHTML(downloadPageUrl, 8000);
             const $ = cheerio.load(html);
@@ -758,7 +980,8 @@ async function resolveOnestreamPageUrl(downloadPageUrl) {
             // fall back to normal chain
         }
         return null;
-    });
+    };
+    return force ? resolve() : cachedRequest(`onestream:${downloadPageUrl}`, CACHE_TTL, resolve);
 }
 
 async function fetchFreshOnestreamSources(onestreamUrl) {
@@ -857,40 +1080,33 @@ async function probeMediaUrl(url) {
     return last;
 }
 
-// Provide up to 3 distinct fallback sources (different CDN hosts) so
-// Nuvio/Stremio can try another source if one CDN edge misbehaves.
+// Return up to 3 stable proxy URLs (each rotates to a different fresh CDN
+// source at play time). Checking just one fresh source here keeps /stream fast;
+// the proxy re-mints tokens on every Range request for the entire playback.
 async function getStreamUrls(downloadPageUrl) {
     const onestreamUrl = await resolveOnestreamPageUrl(downloadPageUrl);
-    const results = [];
-    const seen = new Set();
+    const target = onestreamUrl || downloadPageUrl;
+    let verified = false;
     if (onestreamUrl) {
-        for (let attempt = 0; attempt < 4 && results.length < 3; attempt++) {
+        for (let attempt = 0; attempt < 2 && !verified; attempt++) {
             const sources = await fetchFreshOnestreamSources(onestreamUrl);
-            for (const src of sources) {
-                if (seen.has(src)) continue;
-                seen.add(src);
+            for (const src of sources.slice(0, 2)) {
                 const probe = await probeMediaUrl(src);
-                if (probe.ok) results.push(src);
-                if (results.length >= 3) break;
+                if (probe.ok) { verified = true; break; }
             }
         }
+    } else {
+        verified = Boolean(await getStreamUrl(downloadPageUrl));
     }
-    if (!results.length) {
-        const single = await getStreamUrl(downloadPageUrl);
-        if (single) results.push(single);
-    }
-    return results;
+    if (!verified) return [];
+    return [0, 1, 2].map(i => makeProxyUrl(target, i));
 }
 
 async function resolveStreamsFromDownloadPage(downloadPageUrl, textHint = '') {
     const urls = await getStreamUrls(downloadPageUrl);
     const label = (textHint || 'Stream').replace(/isaiDub.?io?s*[-:]?s*/gi, '').replace(/Moviesda.?Mobi?s*/gi, '').trim() || 'Stream';
     const quality = parseQualityFromText(label) || parseQualityFromText(downloadPageUrl) || 'HD';
-    return urls.filter(url =>
-        isPlayableMediaUrl(url, '')
-        || /\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(url)
-        || /(download|open)\.php\?.*(stream=1|dl=)/i.test(url)
-    ).map((url, i) => ({
+    return urls.map((url, i) => ({
         url,
         title: i === 0 ? label : `${label} (Source ${i + 1})`,
         quality
@@ -1073,7 +1289,7 @@ function buildManifest(flavor = 'stremio') {
     return {
         id: isNuvio ? 'org.moviesda.nuvio.addon' : 'org.stremio.moviesda',
         name: isNuvio ? 'Moviesda + IsaiDub (Nuvio)' : 'Moviesda Tamil Movies',
-        version: isNuvio ? '1.1.2' : '2.3.2',
+        version: isNuvio ? '1.2.0' : '2.4.0',
         description: isNuvio
             ? 'Tamil Moviesda and IsaiDub dubbed movies/series with direct streams. Nuvio/Stremio addon protocol.'
             : 'Direct Moviesda/IsaiDub streams on Cinemeta movies and series. One shared domain for all users.',
@@ -1352,8 +1568,8 @@ if (require.main === module) {
     // Nuvio expects CORS and Cache-Control on every response; harmless for Stremio too.
     app.use((req, res, next) => {
         res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
         if (req.path.startsWith('/stream/')) {
             res.setHeader('Cache-Control', 'public, max-age=30');
         } else {
@@ -1361,6 +1577,16 @@ if (require.main === module) {
         }
         if (req.method === 'OPTIONS') return res.sendStatus(204);
         next();
+    });
+
+    // Stable proxy URLs handed to players: refresh the upstream token on every
+    // Range request so playback never cuts off after ~5 minutes.
+    app.all('/media/:key/:idx?', async (req, res) => {
+        const target = decodeMediaKey(req.params.key);
+        if (!target) return res.status(400).end('invalid media key');
+        const idx = Math.max(0, parseInt(req.params.idx, 10) || 0);
+        const isHead = req.method === 'HEAD';
+        await pipeUpstreamMedia(target, req, res, isHead, idx);
     });
 
     // Nuvio alias under /nuvio/* shares the exact same handlers and caches.
