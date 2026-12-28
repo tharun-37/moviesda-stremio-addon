@@ -78,6 +78,13 @@ function extractDomain(url) {
     }
 }
 
+// Public IDs omit the trailing slash so Stremio/Nuvio requests never end in
+// `%2F.json` (rejected by some edge proxies). Upstream sites require the slash,
+// so restore it whenever an ID is resolved into a page URL.
+function withPageSlash(url) {
+    return /^https?:\/\//i.test(url) && !/[?#]/.test(url) && !url.endsWith('/') ? `${url}/` : url;
+}
+
 // Movie IDs saved in Stremio contain the domain that was current when they were
 // added. When the owner changes the global domain, rewrite those old IDs so
 // existing users keep working without reinstalling.
@@ -86,10 +93,10 @@ function rewriteMovieUrl(rawUrl, targetDomain) {
         const url = new URL(rawUrl);
         if (/moviesda/i.test(url.hostname) && url.hostname !== targetDomain) {
             url.hostname = targetDomain;
-            return url.href;
+            return withPageSlash(url.href);
         }
     } catch { /* not a full URL - leave it alone */ }
-    return rawUrl;
+    return withPageSlash(rawUrl);
 }
 
 // Same for IsaiDub IDs: when the owner changes dubbedDomain in config.json,
@@ -99,10 +106,10 @@ function rewriteDubbedUrl(rawUrl, targetDomain) {
         const url = new URL(rawUrl);
         if (/isai?dub/i.test(url.hostname) && url.hostname !== targetDomain) {
             url.hostname = targetDomain;
-            return url.href;
+            return withPageSlash(url.href);
         }
     } catch { /* not a full URL - leave it alone */ }
-    return rawUrl;
+    return withPageSlash(rawUrl);
 }
 
 // ============ MEDIA LINK ROTATION (fixes ~5 min upstream token expiry) ============
