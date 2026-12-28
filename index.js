@@ -105,12 +105,15 @@ function rewriteDubbedUrl(rawUrl, targetDomain) {
     return rawUrl;
 }
 
-// ============ MEDIA PROXY (fixes ~5 min upstream token expiry) ============
-// Upstream CDN links (open.php?dl=... and final ?htag=... URLs) expire after
-// ~5 minutes, which cuts off long movies mid-play. The addon gives players a
-// stable /media/... URL and re-mints a fresh upstream token on every Range
-// request, piping bytes through without buffering.
+// ============ MEDIA LINK ROTATION (fixes ~5 min upstream token expiry) ============
+// Upstream CDN links expire ~5 minutes after minting, which cuts off long
+// movies mid-play. The addon hands players a stable /media/... URL that 302s
+// to a freshly minted, verified CDN URL on EVERY player request (play, seek,
+// retry) - costing only a few hundred bytes of Render bandwidth instead of
+// relaying gigabytes of video. Set MEDIA_PROXY_RELAY=1 (paid/Pro plan) to use
+// /relay/... which pipes bytes and resumes with a fresh token on disconnect.
 const PROXY_SECRET = process.env.MEDIA_PROXY_SECRET || 'moviesda-shared-media-proxy-v1';
+const USE_BYTE_RELAY = process.env.MEDIA_PROXY_RELAY === '1';
 
 function getPublicBaseUrl() {
     return (process.env.RENDER_EXTERNAL_URL || process.env.PUBLIC_BASE_URL
@@ -138,7 +141,25 @@ function decodeMediaKey(key) {
 }
 
 function makeProxyUrl(target, sourceIndex = 0) {
-    return `${getPublicBaseUrl()}/media/${encodeMediaKey(target)}/${sourceIndex}`;
+    const route = USE_BYTE_RELAY ? 'relay' : 'media';
+    return `${getPublicBaseUrl()}/${route}/${encodeMediaKey(target)}/${sourceIndex}`;
+}
+
+// Find one freshly signed, actually playable CDN URL and 302 the player to it.
+async function redirectToFreshSource(target, idx, res) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const sources = await getProxySources(target, attempt >= 1);
+        if (!sources.length) break;
+        for (const src of rotateSources(sources, idx)) {
+            const probe = await probeMediaUrl(src);
+            if (probe.ok && probe.url) {
+                res.setHeader('Cache-Control', 'no-store');
+                res.setHeader('Access-Control-Allow-Origin', '*');
+                return res.redirect(302, probe.url);
+            }
+        }
+    }
+    return res.status(502).end('no playable upstream source');
 }
 
 async function getProxySources(target, force = false) {
@@ -1289,7 +1310,7 @@ function buildManifest(flavor = 'stremio') {
     return {
         id: isNuvio ? 'org.moviesda.nuvio.addon' : 'org.stremio.moviesda',
         name: isNuvio ? 'Moviesda + IsaiDub (Nuvio)' : 'Moviesda Tamil Movies',
-        version: isNuvio ? '1.2.0' : '2.4.0',
+        version: isNuvio ? '1.2.1' : '2.4.1',
         description: isNuvio
             ? 'Tamil Moviesda and IsaiDub dubbed movies/series with direct streams. Nuvio/Stremio addon protocol.'
             : 'Direct Moviesda/IsaiDub streams on Cinemeta movies and series. One shared domain for all users.',
@@ -1579,14 +1600,22 @@ if (require.main === module) {
         next();
     });
 
-    // Stable proxy URLs handed to players: refresh the upstream token on every
-    // Range request so playback never cuts off after ~5 minutes.
+    // Default: 302 to a fresh verified CDN URL on every play/seek/retry.
+    // Uses negligible Render bandwidth, so free Hobby workspaces stay online.
     app.all('/media/:key/:idx?', async (req, res) => {
         const target = decodeMediaKey(req.params.key);
         if (!target) return res.status(400).end('invalid media key');
         const idx = Math.max(0, parseInt(req.params.idx, 10) || 0);
-        const isHead = req.method === 'HEAD';
-        await pipeUpstreamMedia(target, req, res, isHead, idx);
+        await redirectToFreshSource(target, idx, res);
+    });
+
+    // Opt-in full byte relay (MEDIA_PROXY_RELAY=1) for Pro/paid Render plans:
+    // re-mints tokens and resumes mid-transfer if the CDN drops the connection.
+    app.all('/relay/:key/:idx?', async (req, res) => {
+        const target = decodeMediaKey(req.params.key);
+        if (!target) return res.status(400).end('invalid media key');
+        const idx = Math.max(0, parseInt(req.params.idx, 10) || 0);
+        await pipeUpstreamMedia(target, req, res, req.method === 'HEAD', idx);
     });
 
     // Nuvio alias under /nuvio/* shares the exact same handlers and caches.
