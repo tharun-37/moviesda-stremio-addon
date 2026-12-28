@@ -4,9 +4,9 @@ One shared install URL for all users, with one owner-controlled global config. T
 
 ## Hosted install
 
-- **One shared install page:** <https://YOUR-NAME.liveme.page/>
-- **Stremio manifest:** <https://YOUR-NAME.liveme.page/manifest.json>
-- **Nuvio manifest:** <https://YOUR-NAME.liveme.page/nuvio/manifest.json>
+- **One shared install page:** <https://moviesda-addon.liveme.page/>
+- **Stremio manifest:** <https://moviesda-addon.liveme.page/manifest.json>
+- **Nuvio manifest:** <https://moviesda-addon.liveme.page/nuvio/manifest.json>
 
 The install page shows the domains currently in use and has a single "Install in Stremio" button for all users. After installing, Moviesda/IsaiDub streams appear under normal Stremio/Cinemeta movie and series search results, like Torrentio.
 
@@ -30,19 +30,19 @@ There is no per-user override. `/configure` redirects back to the shared install
 ## Deploy on liveme.dev (free, no credit card)
 
 1. Create a free account at <https://liveme.dev/register> and choose your `<name>.liveme.page` address.
-2. Connect the GitHub repository `tharun-37/moviesda-stremio-addon`, branch `main` (dashboard → GitHub, or via the liveme MCP tool `liveme_git_connect`). Every push to `main` auto-deploys.
+2. Connect the GitHub repository `tharun-37/moviesda-stremio-addon`, branch `main` (dashboard → GitHub, or via the liveme MCP tool `liveme_git_connect`), and add the GitHub `push` webhook using the payload URL and secret shown on liveme's Deploys page. Every push to `main` then auto-deploys.
 3. Set these app environment variables in the liveme dashboard (or with `liveme_env_set`):
 
 | Variable | Value |
 | --- | --- |
-| `PUBLIC_BASE_URL` | `https://<name>.liveme.page` (must match your real address, so `/media/...` stream links resolve back to this host) |
+| `PUBLIC_BASE_URL` | `https://moviesda-addon.liveme.page` (must match your real address, so `/media/...` stream links resolve back to this host) |
 | `ADDON_FLAVOR` | `stremio` (the same instance also serves `/nuvio/*`) |
 | `GLOBAL_CONFIG_URL` | `https://raw.githubusercontent.com/tharun-37/moviesda-config/main/config.json` |
 
 `liveme.json` sets the start command (`node index.js`). Free plan includes 10 TB/month bandwidth and 1 running Node.js app.
 
-4. Set the GitHub repository variable `LIVEME_BASE_URL` to `https://<name>.liveme.page` so the keepalive workflow pings the new host instead of the suspended Render URLs.
-5. Verify `https://<name>.liveme.page/health`, `/manifest.json`, `/nuvio/manifest.json`, then give out the new install link. No user reinstall is needed if the address never changes.
+4. Set the GitHub repository variable `LIVEME_BASE_URL` to `https://moviesda-addon.liveme.page` so the keepalive workflow pings `/health` every 10 minutes.
+5. Verify `https://moviesda-addon.liveme.page/health`, `/manifest.json`, `/nuvio/manifest.json`, then give out the shared install link. No user reinstall is needed if the address never changes.
 
 ## Run locally
 
