@@ -451,7 +451,9 @@ function addMovieToList(movies, url, domain, poster = '') {
     if (movies.some(m => m.slug === slug.toLowerCase())) return false;
     
     movies.push({
-        id: `moviesda:${url}`,
+        // No trailing slash in IDs: Stremio/Nuvio request `<encoded id>.json`,
+        // and a `%2F` immediately before `.json` is rejected by some edge proxies.
+        id: `moviesda:${url.replace(/\/$/, '')}`,
         type: slug.includes('web-series') ? 'series' : 'movie',
         name: title,
         releaseInfo: year,
@@ -550,7 +552,7 @@ async function buildDubbedIndex(movies, domain) {
                             // Avoid duplicates
                             if (!movies.some(m => m.slug === slug.toLowerCase())) {
                                 movies.push({
-                                    id: `isaidub:${fullUrl}`,
+                                    id: `isaidub:${fullUrl.replace(/\/$/, '')}`,
                                     type: slug.includes('-tamil-dubbed-web-series') ? 'series' : 'movie',
                                     name: title,
                                     releaseInfo: year,
@@ -1388,7 +1390,7 @@ const handleCatalog = async (args) => {
             metas: (skip > 0 ? filtered.slice(skip) : filtered)
                 .slice(0, 100)
                 .map(r => ({
-                    id: r.id,
+                    id: r.id.replace(/\/$/, ''),
                     type: r.type,
                     name: r.name,
                     poster: r.poster ? (r.poster.startsWith('http') ? r.poster : `https://${r.id.startsWith('isaidub:') ? dubbedDomain : domain}${r.poster}`) : '',
