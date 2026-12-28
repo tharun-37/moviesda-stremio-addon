@@ -1,4 +1,4 @@
-name: Keep Render addons awake
+name: Keep addon awake
 
 on:
   schedule:
@@ -9,10 +9,11 @@ jobs:
   ping:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # Set the repository variable LIVEME_BASE_URL to your https://<name>.liveme.page address.
+    if: vars.LIVEME_BASE_URL != ''
     steps:
-      - name: Ping Stremio addon
+      - name: Ping shared addon
+        env:
+          LIVEME_BASE_URL: ${{ vars.LIVEME_BASE_URL }}
         run: |
-          curl -fsS --max-time 60 --retry 3 --retry-delay 5 https://moviesda-stremio-addon.onrender.com/health
-      - name: Ping Nuvio addon
-        run: |
-          curl -fsS --max-time 60 --retry 3 --retry-delay 5 https://moviesda-nuvio-addon.onrender.com/health
+          curl -fsS --max-time 60 --retry 3 --retry-delay 5 "${LIVEME_BASE_URL%/}/health"

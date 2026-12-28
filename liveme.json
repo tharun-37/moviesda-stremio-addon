@@ -1,0 +1,4 @@
+{
+  "kind": "node",
+  "start": "node index.js"
+}
