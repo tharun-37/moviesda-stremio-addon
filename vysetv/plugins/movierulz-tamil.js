@@ -1,8 +1,9 @@
-// VyseTV plugin: 5movierulz.equipment — Tamil originals only.
+// VyseTV plugin: 5movierulz.equipment - Tamil originals only.
 // Searches the site's Tamil year categories, then extracts the post's player
 // links (embedded `locations` array + "VERIFIED SERVER SOURCE" mirror buttons)
-// and returns playable HLS/MP4 streams when a host serves one directly.
-// VyseTV does not play magnet links, so torrent-only posts return [].
+// and returns DIRECT HLS/MP4 streams when a host serves one directly.
+// VyseTV does not play magnet links from plugins (it has its own torrent engine),
+// so torrent-only posts return [].
 var BASE = 'https://www.5movierulz.equipment';
 var TAMIL_CATEGORIES = [
   '/category/tamil-movies-2026',
@@ -55,9 +56,9 @@ async function findPost(q) {
       var info = typeof parseTitle === 'function' ? parseTitle(title) : { title: title, year: null };
       listings.push({ name: info.title || title, year: info.year, url: href, raw: title });
     }
-    // Enough candidates from the requested year and newer to match confidently.
     if (listings.length >= 20) break;
   }
+  // Use VyseTV's bestMatch helper
   if (typeof bestMatch === 'function') {
     return bestMatch(listings, q, function (it) { return { title: it.name, year: it.year }; });
   }
@@ -96,20 +97,20 @@ function playerLocations(html) {
   return out;
 }
 
-function extractMedia(body, url) {
+function extractDirectMedia(body, url) {
   var nodes = parseHtml(body).select('source[src], video[src]');
   for (var i = 0; i < nodes.length; i++) {
     var src = nodes[i].attr('src');
-    if (src && /^https?:\/\//i.test(src) && /\.(?:m3u8|mp4)(?:$|\?)/i.test(src)) {
+    if (src && /^https?:\/\//i.test(src) && /\.(?:m3u8|mp4|mkv|webm)(?:[?&#]|$)/i.test(src)) {
       return { url: src, type: /\.m3u8/i.test(src) ? 'hls' : 'mp4' };
     }
   }
   var m = /(https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*)/i.exec(body);
   if (m) return { url: typeof unescapeHtml === 'function' ? unescapeHtml(m[1]) : m[1], type: 'hls' };
-  var p = /(https?:\/\/[^"'\s<>]+\.mp4[^"'\s<>]*)/i.exec(body);
+  var p = /(https?:\/\/[^"'\s<>]+\.(?:mp4|mkv|webm)[^"'\s<>]*)/i.exec(body);
   if (p) return { url: typeof unescapeHtml === 'function' ? unescapeHtml(p[1]) : p[1], type: 'mp4' };
   // Direct media response (the URL itself is the file, no HTML player page).
-  if (/\.(?:m3u8|mp4)(?:$|\?)/i.test(url)) {
+  if (/\.(?:m3u8|mp4|mkv|webm)(?:[?&#]|$)/i.test(url)) {
     return { url: url, type: /\.m3u8/i.test(url) ? 'hls' : 'mp4' };
   }
   return null;
@@ -129,7 +130,7 @@ async function getStreams(q) {
     var u = candidates[i];
     var r = await http(u, { method: 'GET', timeout: 7000 });
     if (r.status !== 200 || !r.text) continue;
-    var media = extractMedia(r.text, r.url || u);
+    var media = extractDirectMedia(r.text, r.url || u);
     if (!media || seen[media.url]) continue;
     seen[media.url] = 1;
     out.push({
@@ -141,6 +142,6 @@ async function getStreams(q) {
       label: post.raw.replace(/\[tamil\]/i, '').trim()
     });
   }
-  console.log('movierulz-tamil: ' + post.name + ' -> ' + out.length + ' streams');
+  console.log('movierulz-tamil: ' + post.name + ' -> ' + out.length + ' direct streams');
   return out;
 }

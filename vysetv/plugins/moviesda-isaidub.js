@@ -91,10 +91,11 @@ async function findFilm(q, cfg) {
       if (inf.title) items.push({ name: inf.title, year: inf.year, url: loc, dubbed: /-tamil-dubbed-movie/i.test(loc) || cfg.dubbedDomain === cfg.domain });
     }
   }
+  // Use VyseTV's bestMatch helper
   if (typeof bestMatch === 'function') {
     return bestMatch(items, q, function (it) { return { title: it.name, year: it.year }; });
   }
-  // Fallback if helpers are ever unavailable.
+  // Fallback
   var want = normTitle ? normTitle(q.title) : String(q.title || '').toLowerCase();
   for (var k = 0; k < items.length; k++) {
     if (normTitle ? normTitle(items[k].name) === want : items[k].name.toLowerCase() === want) return items[k];
@@ -103,7 +104,10 @@ async function findFilm(q, cfg) {
 }
 
 // On an IsaiDub download page: /download/page/ID/ -> dubpage.xyz -> onestream player -> <source src>.
-async function isaidubSources(downloadUrl) {
+// Returns DIRECT playable URLs (mp4), not wrapper pages.
+// The wrapper at download.isaidub.dad 302-redirects to the actual MP4 on cloudflarestorage.
+// VyseTV's http() follows redirects and returns final URL in response.url
+async function isaidubDirectSources(downloadUrl) {
   var id = /\/download\/page\/(\d+)/i.exec(downloadUrl || '');
   var onestream = '';
   if (id) {
@@ -122,24 +126,43 @@ async function isaidubSources(downloadUrl) {
   var nodes = pd.select('source[src], video[src]');
   for (var i = 0; i < nodes.length; i++) {
     var src = nodes[i].attr('src');
-    if (src && /^https?:\/\//i.test(src)) sources.push(src);
+    if (src && /^https?:\/\//i.test(src) && /\.(?:mp4|mkv|webm)(?:[?&#]|$)/i.test(src)) sources.push(src);
   }
   if (!sources.length) {
-    var raw = player.match(/https?:\/\/[^"'\s<>]+\.mp4[^"'\s<>]*/gi) || [];
+    var raw = player.match(/https?:\/\/[^"'\s<>]+\.(?:mp4|mkv|webm)[^"'\s<>]*/gi) || [];
     for (var j = 0; j < raw.length; j++) sources.push(unescapeHtml ? unescapeHtml(raw[j]) : raw[j]);
   }
-  return sources;
+  // Follow wrapper redirects: VyseTV's http() follows redirects, final URL in response.url
+  var finalSources = [];
+  for (var k = 0; k < sources.length; k++) {
+    var src = sources[k];
+    try {
+      var r = await http(src, { method: 'GET', timeout: 15000 });
+      var finalUrl = r.url || src;
+      if (/\.(?:mp4|mkv|webm)(?:[?&#]|$)/i.test(finalUrl)) {
+        finalSources.push(finalUrl);
+      } else {
+        finalSources.push(src);
+      }
+    } catch (e) {
+      finalSources.push(src);
+    }
+  }
+  return finalSources;
 }
 
 // On a Moviesda download page follow its link chain to play.onestream.today.
-async function moviesdaSources(downloadUrl) {
+// Returns DIRECT playable URLs (mp4), not wrapper pages.
+async function moviesdaDirectSources(downloadUrl) {
   var url = downloadUrl;
   for (var step = 0; step < 5; step++) {
     var html = await page(url);
     if (!html) return [];
     var d = parseHtml(html);
     var direct = d.selectFirst('source[src], video[src]');
-    if (direct && /^https?:\/\//i.test(direct.attr('src'))) return [direct.attr('src')];
+    if (direct && /^https?:\/\//i.test(direct.attr('src')) && /\.(?:mp4|mkv|webm)(?:$|\?)/i.test(direct.attr('src'))) {
+      return [direct.attr('src')];
+    }
     var next = d.selectFirst('a[href*="play.onestream.today/stream/page/"], a[href*="download.kollydown.xyz/download/page/"], a[href*="view.kollyview.xyz/open/file/"]');
     if (!next) {
       var m = /https?:\/\/(?:play\.onestream\.today\/stream\/page|download\.kollydown\.xyz\/download\/page|view\.kollyview\.xyz\/open\/file)\/\d+/i.exec(html);
@@ -165,8 +188,6 @@ async function getStreams(q) {
   var doc = parseHtml(first);
 
   // Walk nested release/quality folders (up to 4 levels) to collect download pages.
-  // IsaiDub: /movie/<film>/ -> /movie/<release>/ -> /movie/<quality>/ -> /download/page/<id>/
-  // Moviesda: /<film>-tamil-movie/ -> /<release>-movie/ -> /<quality>-movie/ -> /download/<slug>/
   var seenPages = { __visited: 0 };
   var downloads = [];
   var queue = [{ url: startUrl, label: film.name, depth: 0 }];
@@ -200,7 +221,7 @@ async function getStreams(q) {
   for (var k = 0; k < downloads.length && checked < 8 && out.length < 8; k++) {
     var dl = downloads[k];
     checked++;
-    var sources = isDubbed ? await isaidubSources(dl.url) : await moviesdaSources(dl.url);
+    var sources = isDubbed ? await isaidubDirectSources(dl.url) : await moviesdaDirectSources(dl.url);
     for (var s = 0; s < sources.length && out.length < 8; s++) {
       var u = sources[s];
       if (seen[u]) continue;
@@ -215,6 +236,6 @@ async function getStreams(q) {
       });
     }
   }
-  console.log('moviesda-isaidub: ' + film.name + ' -> ' + out.length + ' streams');
+  console.log('moviesda-isaidub: ' + film.name + ' -> ' + out.length + ' direct streams');
   return out;
 }
