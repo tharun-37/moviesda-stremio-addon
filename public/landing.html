@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TamilVault — Tamil Movies & Series</title>
+<meta name="description" content="Direct Tamil streams for Stremio, Nuvio & VyseTV. Moviesda, IsaiDub, 1TamilMV, 5MovieRulz.">
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+          font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color:#eef0f4;
+          background: radial-gradient(ellipse at 20% 20%, #2a1f4d 0%, #0e1117 60%, #050505 100%); }
+  .card { width:min(640px,94vw); padding:40px 36px; border-radius:20px; text-align:center;
+           background:rgba(24,28,37,0.95); box-shadow:0 30px 80px rgba(0,0,0,0.4), 0 0 0 1px rgba(255,255,255,0.05), inset 0 1px 0 rgba(255,255,255,0.05);
+           backdrop-filter: blur(10px); position:relative; }
+  .github-corner { position:absolute; top:20px; right:20px; z-index:10; }
+  .github-corner a { display:flex; align-items:center; gap:8px; padding:10px 14px; border-radius:50px;
+      background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.12);
+      color:#eef0f4; text-decoration:none; font-weight:600; font-size:14px;
+      transition:all 0.2s ease; backdrop-filter: blur(8px); }
+  .github-corner a:hover { background:rgba(255,255,255,0.15); border-color:rgba(255,255,255,0.2);
+      transform:translateY(-2px); box-shadow:0 8px 24px rgba(0,0,0,0.3); }
+  .github-corner svg { width:20px; height:20px; flex-shrink:0; }
+  .logo { display:inline-flex; align-items:center; gap:10px; margin-bottom:8px; }
+  .logo svg { width:44px; height:44px; }
+  .logo-text { font-size:28px; font-weight:800; letter-spacing:-0.5px; background:linear-gradient(135deg,#a855f7 0%,#22d3ee 100%);
+      -webkit-background-clip:text; background-clip:text; color:transparent; }
+  .tagline { margin:0 0 28px; color:#9aa4b8; font-size:15px; line-height:1.5; }
+  .domain-badge { display:inline-flex; align-items:center; gap:8px; padding:10px 16px; border-radius:100px;
+      background:rgba(168,85,247,0.12); border:1px solid rgba(168,85,247,0.25);
+      font-size:13px; color:#c4b5fd; font-weight:500; margin-bottom:28px; }
+  .domain-badge svg { width:16px; height:16px; flex-shrink:0; color:#a855f7; }
+  .domain-badge span { font-family:ui-monospace,SFMono-Regular,monospace; }
+  .btn-grid { display:grid; grid-template-columns:1fr; gap:12px; margin-bottom:20px; }
+  .btn { display:flex; align-items:center; justify-content:center; gap:10px; width:100%; padding:16px 20px;
+      border-radius:14px; text-decoration:none; font-weight:700; font-size:16px;
+      transition:all 0.18s ease; border:none; cursor:pointer; }
+  .btn:active { transform:scale(0.98); }
+  .btn svg { width:22px; height:22px; flex-shrink:0; }
+  .btn-stremio { background:linear-gradient(135deg,#8b5cf6 0%,#a855f7 100%); color:#fff; }
+  .btn-stremio:hover { box-shadow:0 6px 24px rgba(139,92,246,0.4); }
+  .btn-nuvio { background:linear-gradient(135deg,#06b6d4 0%,#0ea5e9 100%); color:#fff; }
+  .btn-nuvio:hover { box-shadow:0 6px 24px rgba(6,182,212,0.4); }
+  .btn-vysetv { background:linear-gradient(135deg,#f97316 0%,#fb923c 100%); color:#fff; }
+  .btn-vysetv:hover { box-shadow:0 6px 24px rgba(249,115,22,0.4); }
+  .info { margin-top:24px; padding-top:20px; border-top:1px solid rgba(255,255,255,0.06); }
+  .info p { margin:8px 0; color:#6b7a94; font-size:13px; line-height:1.6; }
+  .info code { background:rgba(255,255,255,0.06); padding:2px 6px; border-radius:4px;
+      font-family:ui-monospace,SFMono-Regular,monospace; font-size:12px; color:#a5b4fc; }
+  .manifest { margin-top:16px; font-size:12px; color:#6b7a98; word-break:break-all; }
+  .manifest code { color:#818cf8; }
+  @media (min-width:480px) {
+    .btn-grid { grid-template-columns:repeat(3,1fr); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    * { transition:none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="github-corner">
+    <a href="https://github.com/tharun-37/moviesda-stremio-addon" target="_blank" rel="noopener" aria-label="Star on GitHub">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.3 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.604-2.665-.3-5.466-1.33-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.124-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.22 2.85.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.62-5.475.42.36.81 1.09.81 2.2 0 1.59-.015 2.875-.015 3.27 0 .32.22.69.82.576C20.565 17.19 24 12.5 24 12c0-6.63-5.37-12-12-12z"/></svg>
+      <span>Star</span>
+    </a>
+  </div>
+  <div class="logo">
+    <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+      <rect width="64" height="64" rx="14" fill="url(#grad)"/>
+      <path d="M18 22h28v20H18z" fill="white"/>
+      <path d="M23 27h18v4H23z" fill="#1e1e2e"/>
+      <path d="M23 35h12v4H23z" fill="#1e1e2e"/>
+      <path d="M23 43h8v4H23z" fill="#1e1e2e"/>
+      <defs><linearGradient id="grad" x1="0" y1="0" x2="64" y2="64"><stop offset="0%" stop-color="#8b5cf6"/><stop offset="100%" stop-color="#06b6d4"/></linearGradient></defs>
+    </svg>
+    <span class="logo-text">TamilVault</span>
+  </div>
+  <p class="tagline">Direct Tamil streams · Moviesda · IsaiDub · 1TamilMV · 5MovieRulz</p>
+  <div class="domain-badge">
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm-1-13h2v6h-2zm0 8h2v2h-2z"/></svg>
+    <span>${domain}</span>
+  </div>
+  <div class="btn-grid" role="list" aria-label="Install options">
+    <a class="btn btn-stremio" href="stremio://${host}/manifest.json" role="listitem" aria-label="Install in Stremio">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93c-3.72-.52-7-3.93-7-7.93 0-2.86 2.07-5.23 4.79-5.91.25-.06.51-.1.78-.1.27 0 .52.04.78.1C10.07 3.5 12 5.87 12 8.73V5c0-.83-.67-1.5-1.5-1.5S9 4.17 9 5v1.86c-.02-.23-.03-.46-.03-.7 0-2.76 2.11-5 4.75-5.91.27.06.53.1.8.1.18 0 .36-.01.54-.03V10c0 .55.45 1 1 1s1-.45 1-1V5c0-2.64 2.11-4.78 4.75-4.91 2.58.13 4.65 2.27 4.75 4.91v2.08c-.18.22-.35.44-.53.7z"/></svg>
+      <span>Stremio</span>
+    </a>
+    <a class="btn btn-nuvio" href="nuvio://${host}/nuvio/manifest.json" role="listitem" aria-label="Install in Nuvio">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 17h-2v-2h2v2zm2.07-7.75l-.9.92C13.45 12.9 13 13.5 13 15h-2v-.5c0-1.1.9-2 2-2h1V7h-2v2H8v2h2v2H8v2h2v1c0 2.76-2.24 5-5 5-1.34 0-2.54-.64-3.3-1.55l-.9.92C7.95 20.18 9.2 21 11 21c3.87 0 7-3.13 7-7s-3.13-7-7-7c-1.73 0-3.36.86-4.4 2.1l.9-.92C11.13 5.54 12.37 5 13.5 5c1.2 0 2.26.49 3.07 1.25l.9-.92C13.9 4.5 12.8 4 12 4c-4.42 0-8 3.58-8 8s3.58 8 8 8c1.63 0 3.14-.66 4.33-1.72l.9.92c-.87.8-1.8 1.7-2.83 2.5z"/></svg>
+      <span>Nuvio</span>
+    </a>
+    <a class="btn btn-vysetv" href="https://${host}/vysetv/repo.json" role="listitem" aria-label="Add to VyseTV">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>
+      <span>VyseTV</span>
+    </a>
+  </div>
+  <div class="info">
+    <p>One shared backend for all apps. Domains updated globally via <code>moviesda-config</code>.</p>
+    <p>Stremio &amp; Nuvio: direct MP4. VyseTV: magnets (1TamilMV) + direct (Moviesda/IsaiDub).</p>
+  </div>
+  <p class="manifest">Addon URL: <code>${manifestUrl}</code></p>
+</div>
+</body>
+</html>

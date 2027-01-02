@@ -1988,17 +1988,21 @@ if (require.main === module) {
     app.use('/stremio', getRouter(stremioInterface));
     app.use('/', getRouter(rootInterface));
 
+    // Serve static landing page with dynamic domain injection
     app.get('/', async (req, res) => {
         try {
             const config = await getGlobalConfig();
             const manifestUrl = `${req.protocol}://${req.get('host')}/manifest.json`;
+            const domain = `${config.domain} + ${config.dubbedDomain || DEFAULT_DUBBED_DOMAIN}`;
+            
+            // Read the static HTML and inject dynamic values
+            const landingHtml = fs.readFileSync(path.join(__dirname, 'public', 'landing.html'), 'utf8')
+                .replace(/\$\{domain\}/g, domain)
+                .replace(/\$\{manifestUrl\}/g, manifestUrl)
+                .replace(/\$\{host\}/g, req.get('host'));
+            
             res.setHeader('content-type', 'text/html; charset=utf-8');
-            res.end(landingPage(
-                req.get('host'),
-                manifestUrl,
-                `${config.domain} + ${config.dubbedDomain || DEFAULT_DUBBED_DOMAIN}`,
-                flavor
-            ));
+            res.end(landingHtml);
         } catch (err) {
             res.status(500).send(err.message);
         }
