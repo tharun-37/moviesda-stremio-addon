@@ -444,7 +444,9 @@ async function fetchHTML(url, timeoutMs = 30000) {
 
 // ============ MOVIE INDEX (from sitemap + A-Z listings + latest) ============
 function addMovieToList(movies, url, domain, poster = '') {
-    if (!url.includes(domain)) return false;
+    // Accept both old (moviesda38.com) and new (moviesda39.com) domains during transition
+    const validDomains = [domain, domain.replace('39', '38'), domain.replace('38', '39')];
+    if (!validDomains.some(d => url.includes(d))) return false;
     
     const slug = url.replace(`https://${domain}/`, '').replace(/\/$/, '');
     // Only movie/web-series pages
@@ -956,7 +958,8 @@ async function getFolderLinks(pageUrl) {
         // isaidub: a[href*="/movie/"] (for original, season, quality folders)
         // .folder a covers isaiDub's generic quality/release folder pages
         // (e.g. "-hd-line-audio", "-movie-hq-predvd") that the suffix rules miss.
-        $('.f a, .folder a[href*="/movie/"], a[href*="-movie/"], a[href*="-web-series/"], a[href*="/movie/"][href*="-original"], a[href*="/movie/"][href*="-season"], a[href*="/movie/"][href*="-1080p"], a[href*="/movie/"][href*="-720p"], a[href*="/movie/"][href*="-360p"]').each((i, el) => {
+        // Updated for moviesda39.com patterns: -original-movie/, -1080p-hd-movie/, -720p-hd-movie/, -360p-hd-movie/, -hd-movie/
+        $('.f a, .folder a[href*="/movie/"], a[href*="-movie/"], a[href*="-original-movie/"], a[href*="-hd-movie/"], a[href*="-web-series/"], a[href*="/movie/"][href*="-original"], a[href*="/movie/"][href*="-season"], a[href*="/movie/"][href*="-1080p"], a[href*="/movie/"][href*="-720p"], a[href*="/movie/"][href*="-360p"]').each((i, el) => {
             const $el = $(el);
             const href = $el.attr('href');
             const text = $el.text().trim();
@@ -1104,8 +1107,6 @@ async function probeMediaUrl(url) {
             const statusOk = statusCode === 200 || statusCode === 206;
             const playable = isPlayableMediaUrl(finalUrl, contentType) && hasMediaSignature(res.body);
             const ok = statusOk && playable;
-            // We got a real response: reject conclusively when it isn't media bytes
-            // (e.g. 302 to Fastly docs HTML, error pages, Cloudflare blocks).
             const definitiveBad = !ok && statusCode < 500;
             last = { url: finalUrl, finalUrl, ok, contentType, statusCode, definitiveBad };
             if (ok || definitiveBad) return last;
@@ -1120,22 +1121,37 @@ async function probeMediaUrl(url) {
 // Return up to 3 stable proxy URLs (each rotates to a different fresh CDN
 // source at play time). Checking just one fresh source here keeps /stream fast;
 // the proxy re-mints tokens on every Range request for the entire playback.
+// Falls back to full redirect chain traversal if onestream sources fail.
 async function getStreamUrls(downloadPageUrl) {
     const onestreamUrl = await resolveOnestreamPageUrl(downloadPageUrl);
     const target = onestreamUrl || downloadPageUrl;
     let verified = false;
+    let workingSource = null;
+    
     if (onestreamUrl) {
         for (let attempt = 0; attempt < 2 && !verified; attempt++) {
             const sources = await fetchFreshOnestreamSources(onestreamUrl);
             for (const src of sources.slice(0, 2)) {
                 const probe = await probeMediaUrl(src);
-                if (probe.ok) { verified = true; break; }
+                if (probe.ok) { verified = true; workingSource = src; break; }
             }
         }
-    } else {
-        verified = Boolean(await getStreamUrl(downloadPageUrl));
     }
+    
+    // Fallback: try the full redirect chain traversal if onestream sources failed
+    if (!verified) {
+        const fallbackUrl = await getStreamUrl(downloadPageUrl);
+        if (fallbackUrl) {
+            verified = true;
+            workingSource = fallbackUrl;
+        }
+    }
+    
     if (!verified) return [];
+    // If we have a working direct source, use it directly instead of proxy
+    if (workingSource && workingSource !== onestreamUrl) {
+        return [workingSource];
+    }
     return [0, 1, 2].map(i => makeProxyUrl(target, i));
 }
 
@@ -1152,6 +1168,7 @@ async function resolveStreamsFromDownloadPage(downloadPageUrl, textHint = '') {
 
 async function getStreamUrl(downloadPageUrl) {
     const resolveStartedAt = Date.now();
+    console.log('[getStreamUrl] starting for:', downloadPageUrl);
 
     // The CDN issues single-active signed open.*.xyz URLs: asking for a new
     // token invalidates the previous one. Return the stable open.php redirector
@@ -1192,6 +1209,7 @@ async function getStreamUrl(downloadPageUrl) {
     for (let hop = 0; hop < 8; hop++) {
         if (visited.has(current)) break;
         visited.add(current);
+        console.log('[getStreamUrl] hop', hop, 'current:', current);
 
         if (/\.(mp4|m3u8|mkv|webm)(\?|$)/i.test(current) || /(download|open)\.php\?.*(stream=1|dl=)/i.test(current)) {
             candidates.push(current);
@@ -1229,14 +1247,19 @@ async function getStreamUrl(downloadPageUrl) {
         let next = null;
         for (const selector of selectors) {
             const href = $(selector).first().attr('href');
-            if (href) { next = resolveUrl(href, current); break; }
+            if (href) { next = resolveUrl(href, current); console.log('[getStreamUrl] selector', selector, '->', next); break; }
         }
-        if (!next) break;
+        if (!next) {
+            console.log('[getStreamUrl] no next link found, breaking');
+            break;
+        }
         current = next;
     }
 
+    console.log('[getStreamUrl] candidates collected:', candidates.length);
     // Try collected candidates (from chain) before giving up
     for (const candidate of candidates) {
+        console.log('[getStreamUrl] trying candidate:', candidate);
         const ok = await tryCandidate(candidate, 'chain');
         if (ok) return ok;
     }
@@ -1266,14 +1289,17 @@ async function getStreamUrl(downloadPageUrl) {
 async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
     if (depth > maxDepth) return [];
 
+    console.log(`[traverseFolders] depth=${depth} url=${pageUrl}`);
     return cachedRequest(`streams:${pageUrl}`, STREAM_CACHE_TTL, async () => {
         const traversalStartedAt = Date.now();
         if (pageUrl.includes('/download/')) {
             const urls = await getStreamUrls(pageUrl);
+            console.log(`[traverseFolders] download page ${pageUrl} -> ${urls.length} urls`);
             return urls.map((url, i) => ({ url, title: i === 0 ? 'Stream' : `Stream (Source ${i + 1})`, quality: 'HD' }));
         }
 
         const downloadLinks = await getDownloadLinks(pageUrl);
+        console.log(`[traverseFolders] download links for ${pageUrl}: ${downloadLinks.length}`);
         timing(`download links ${pageUrl}`, traversalStartedAt);
         if (downloadLinks.length > 0) {
             const groups = await mapLimit(downloadLinks.slice(0, 12), 6, async (dl) => {
@@ -1294,6 +1320,7 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
             .sort((a, b) => qualityScore(parseQualityFromText(b.text) || parseQualityFromText(b.url))
                 - qualityScore(parseQualityFromText(a.text) || parseQualityFromText(a.url)))
             .slice(0, 8);
+        console.log(`[traverseFolders] folders for ${pageUrl}: ${folders.length} ${folders.map(f => f.text + ' ' + f.url).join(', ')}`);
         timing(`folders ${pageUrl}`, traversalStartedAt);
         const groups = await mapLimit(folders, 8, async (folder) => {
             try {
