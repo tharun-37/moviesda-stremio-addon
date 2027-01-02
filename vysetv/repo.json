@@ -1,0 +1,21 @@
+{
+  "name": "Moviesda / IsaiDub / 5MovieRulz Tamil",
+  "plugins": [
+    {
+      "id": "moviesda-isaidub",
+      "name": "Moviesda + IsaiDub",
+      "version": "1.0.0",
+      "note": "Tamil originals and Tamil dubbed movies. Reads the shared moviesda-config JSON for domain rotation.",
+      "types": ["movie"],
+      "url": "plugins/moviesda-isaidub.js"
+    },
+    {
+      "id": "movierulz-tamil",
+      "name": "5MovieRulz Tamil",
+      "version": "1.0.0",
+      "note": "Tamil-only categories from 5movierulz.equipment; returns direct HLS/MP4 links when the site's player hosts them.",
+      "types": ["movie"],
+      "url": "plugins/movierulz-tamil.js"
+    }
+  ]
+}

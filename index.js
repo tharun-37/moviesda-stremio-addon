@@ -1745,6 +1745,9 @@ if (require.main === module) {
         next();
     });
 
+    // Serve VyseTV plugin files (repo.json, plugins/*, tools/*)
+    app.use('/vysetv', express.static(path.join(__dirname, 'vysetv')));
+
     // Default: 302 to a fresh verified CDN URL on every play/seek/retry.
     // Uses negligible Render bandwidth, so free Hobby workspaces stay online.
     app.all('/media/:key/:idx?', async (req, res) => {
