@@ -7,8 +7,13 @@ One shared install URL for all users, with one owner-controlled global config. T
 - **One shared install page:** <https://moviesda-addon.liveme.page/>
 - **Stremio manifest:** <https://moviesda-addon.liveme.page/manifest.json>
 - **Nuvio manifest:** <https://moviesda-addon.liveme.page/nuvio/manifest.json>
+- **VyseTV addon:** <https://moviesda-addon.liveme.page/vysetv/repo.json> (add in VyseTV Settings → Addons → Add addon by URL)
 
 The install page shows the domains currently in use and has a single "Install in Stremio" button for all users. After installing, Moviesda/IsaiDub streams appear under normal Stremio/Cinemeta movie and series search results, like Torrentio.
+
+The VyseTV addon includes both plugins:
+1. **Moviesda + IsaiDub** — Tamil originals & Tamil dubbed movies (domain rotation via shared `moviesda-config`)
+2. **5MovieRulz Tamil** — Tamil-only from 5movierulz.equipment (magnet/torrent streams via Stremio's WebTorrent)
 
 ## Change domains for everyone
 
