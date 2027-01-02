@@ -653,10 +653,15 @@ async function getMovieIndex(domain, latestUrl = '/moviesda-tamil-movies-2026/',
                 return result;
             }
         } else if (savedMovies && savedMovies.movies && savedMovies.movies.length > 100 && Date.now() - saved.time < INDEX_CACHE_TTL) { // file fallback only
-            // New format
-            cache.set(cacheKey, { data: savedMovies, time: saved.time });
-            console.log(`Loaded ${savedMovies.movies.length} movies from cached index`);
-            return savedMovies;
+            // New format; a cached index without dubbedMovies predates IsaiDub support
+            // and would hide newly added dubbed releases (e.g. Avengers: Doomsday).
+            if (!Array.isArray(savedMovies.dubbedMovies) || savedMovies.dubbedMovies.length === 0) {
+                console.log('Cached index lacks dubbedMovies; rebuilding');
+            } else {
+                cache.set(cacheKey, { data: savedMovies, time: saved.time });
+                console.log(`Loaded ${savedMovies.movies.length} movies from cached index`);
+                return savedMovies;
+            }
         }
     } catch { /* no cache yet */ }
 
@@ -810,7 +815,7 @@ async function findMoviesdaUrl(type, rawImdbId, domain, latestUrl = '/moviesda-t
         if (!meta) return null;
 
         const indexData = await getMovieIndex(domain, latestUrl, dubbedDomain);
-        const movies = indexData.movies || indexData; // backward compat
+        const movies = [...(indexData.movies || indexData), ...(indexData.dubbedMovies || [])]; // include IsaiDub dubbed pages
         let best = null;
         let bestScore = 0;
         for (const movie of movies) {
@@ -949,7 +954,9 @@ async function getFolderLinks(pageUrl) {
         const links = [];
         // moviesda: .f a, a[href*="-movie/"], a[href*="-web-series/"]
         // isaidub: a[href*="/movie/"] (for original, season, quality folders)
-        $('.f a, a[href*="-movie/"], a[href*="-web-series/"], a[href*="/movie/"][href*="-original"], a[href*="/movie/"][href*="-season"], a[href*="/movie/"][href*="-1080p"], a[href*="/movie/"][href*="-720p"], a[href*="/movie/"][href*="-360p"]').each((i, el) => {
+        // .folder a covers isaiDub's generic quality/release folder pages
+        // (e.g. "-hd-line-audio", "-movie-hq-predvd") that the suffix rules miss.
+        $('.f a, .folder a[href*="/movie/"], a[href*="-movie/"], a[href*="-web-series/"], a[href*="/movie/"][href*="-original"], a[href*="/movie/"][href*="-season"], a[href*="/movie/"][href*="-1080p"], a[href*="/movie/"][href*="-720p"], a[href*="/movie/"][href*="-360p"]').each((i, el) => {
             const $el = $(el);
             const href = $el.attr('href');
             const text = $el.text().trim();
