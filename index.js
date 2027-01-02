@@ -7,7 +7,17 @@ const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
 const getRouter = require('stremio-addon-sdk/src/getRouter');
+const http = require('http');
+const https = require('https');
 const { getGlobalDomain, getGlobalConfig, CONFIG_URL, DEFAULT_DUBBED_DOMAIN } = require('./globalConfig');
+
+// Shared HTTP agents for connection pooling
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 50, maxFreeSockets: 10, timeout: 60000, keepAliveMsecs: 30000 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 50, maxFreeSockets: 10, timeout: 60000, keepAliveMsecs: 30000 });
+
+// Pre-warm cache for recently successful onestream IDs
+const onestreamIdCache = new Map(); // id -> { url, expiresAt }
+const ONESTREAM_ID_CACHE_TTL = 4 * 60 * 1000; // 4 minutes (shorter than CDN token TTL)
 
 // ============ CONFIGURATION ============
 const DEFAULT_DOMAIN = 'moviesda37.com';
@@ -516,6 +526,7 @@ async function fetchHTML(url, timeoutMs = 30000) {
         timeout: { request: timeoutMs },
         followRedirect: true,
         retry: timeoutMs >= 30000 ? { limit: 2, statusCodes: [500, 502, 503, 504] } : { limit: 0 },
+        agent: { http: httpAgent, https: httpsAgent },
     });
     return response.body;
 }
@@ -1085,11 +1096,11 @@ async function resolveOnestreamPageUrl(downloadPageUrl, force = false) {
                 if (idMatch) return `https://dub.onestream.today/stream/video/${idMatch[1]}`;
             } else {
                 // Direct link when already present, otherwise the current
-                // kollyview.xyz gate or the older moviespage/downloadpage gate.
+                // kollyview.xyz gate or the older moviespage/downloadpage/kollydown gates.
                 const direct = $('a[href*="onestream.today/stream/page/"]').first().attr('href');
                 let idMatch = direct && direct.match(/\/stream\/page\/(\d+)/i);
                 if (!idMatch) {
-                    const gateLink = $('a[href*="view.kollyview.xyz/open/file/"], a[href*="download.moviespage.xyz/download/file/"], a[href*="downloadpage.xyz/download/page/"]').first().attr('href');
+                    const gateLink = $('a[href*="view.kollyview.xyz/open/file/"], a[href*="download.moviespage.xyz/download/file/"], a[href*="downloadpage.xyz/download/page/"], a[href*="download.kollydown.xyz/download/page/"]').first().attr('href');
                     idMatch = gateLink && gateLink.match(/\/(?:file|page)\/(\d+)/i);
                 }
                 if (idMatch) return `https://play.onestream.today/stream/page/${idMatch[1]}`;
@@ -1110,6 +1121,7 @@ async function fetchFreshOnestreamSources(onestreamUrl) {
             timeout: { request: 15000 },
             retry: { limit: 1 },
             cache: false,
+            agent: { http: httpAgent, https: httpsAgent },
         });
         const $ = cheerio.load(res.body);
         const sources = [];
@@ -1177,6 +1189,7 @@ async function probeMediaUrl(url) {
                 decompress: false,
                 responseType: 'buffer',
                 headers: { 'User-Agent': USER_AGENTS[0], Range: 'bytes=0-15' },
+                agent: { http: httpAgent, https: httpsAgent },
             });
             const finalUrl = res.url || url;
             const contentType = (res.headers && (res.headers['content-type'] || res.headers['Content-Type'])) || '';
@@ -1200,81 +1213,124 @@ async function probeMediaUrl(url) {
 // the proxy re-mints tokens on every Range request for the entire playback.
 // Falls back to full redirect chain traversal if onestream sources fail.
 // Includes automatic domain failover for CDN resilience.
+// Runs fallback strategies in parallel with early termination.
 async function getStreamUrls(downloadPageUrl) {
     const onestreamUrl = await resolveOnestreamPageUrl(downloadPageUrl);
     const target = onestreamUrl || downloadPageUrl;
-    let verified = false;
-    let workingSource = null;
-    let source = 'onestream';
     
-    // 1. Try onestream sources first (fastest path)
-    if (onestreamUrl) {
-        for (let attempt = 0; attempt < 2 && !verified; attempt++) {
-            const sources = await fetchFreshOnestreamSources(onestreamUrl);
-            for (const src of sources.slice(0, 3)) {
-                const probe = await probeMediaUrl(src);
-                if (probe.ok) { 
-                    verified = true; 
-                    workingSource = probe.url || src; 
-                    source = 'onestream';
-                    recordOnestreamSuccess();
-                    break; 
-                }
-            }
+    // Strategy 1: onestream sources (fastest, freshest)
+    const onestreamPromise = onestreamUrl ? tryOnestreamSources(onestreamUrl) : Promise.resolve(null);
+    
+    // Strategy 2: Direct redirect chain fallback
+    const fallbackPromise = tryFallbackChain(downloadPageUrl);
+    
+    // Strategy 3: Domain failover (run in parallel with fallback)
+    const originalDomain = extractDomain(downloadPageUrl);
+    const domainFailoverPromises = DOMAIN_FALLBACK_CHAIN
+        .filter(d => d !== extractDomain(downloadPageUrl))
+        .map(domain => tryDomainFailover(downloadPageUrl, domain));
+    
+    // Run all strategies in parallel, take first non-null result
+    const results = await Promise.allSettled([
+        onestreamPromise,
+        fallbackPromise,
+        ...domainFailoverPromises
+    ]);
+    
+    // Find first successful result
+    let result = null;
+    for (const r of results) {
+        if (r.status === 'fulfilled' && r.value) {
+            result = r.value;
+            break;
         }
     }
     
-    // 2. Try direct redirect chain fallback
-    if (!verified) {
-        const fallbackUrl = await getStreamUrl(downloadPageUrl);
-        if (fallbackUrl) {
-            verified = true;
-            workingSource = fallbackUrl;
-            source = 'fallback';
-            recordFallbackSuccess();
-        }
-    }
-    
-    // 3. Try domain failover chain if still no streams
-    if (!verified) {
-        const originalDomain = extractDomain(downloadPageUrl);
-        for (const fallbackDomain of DOMAIN_FALLBACK_CHAIN) {
-            if (fallbackDomain === originalDomain) continue;
-            
-            // Rewrite URL with fallback domain
-            try {
-                const url = new URL(downloadPageUrl);
-                url.hostname = fallbackDomain;
-                const fallbackUrl = url.href;
-                console.log(`[getStreamUrls] Trying domain failover to ${fallbackDomain}`);
-                
-                const fallbackStreamUrl = await getStreamUrl(fallbackUrl);
-                if (fallbackStreamUrl) {
-                    verified = true;
-                    workingSource = fallbackStreamUrl;
-                    source = 'domain-failover';
-                    recordDomainFailover();
-                    break;
-                }
-            } catch (e) {
-                console.log(`[getStreamUrls] Domain failover to ${fallbackDomain} failed:`, e.message);
-            }
-        }
-    }
-    
-    if (!verified) {
+    if (!result) {
         recordStreamMetric('all', false);
         return [];
     }
     
-    // Record success metrics
-    recordStreamMetric(source, true);
+    // Record metrics
+    if (result.source === 'onestream') recordOnestreamSuccess();
+    else if (result.source === 'fallback') recordFallbackSuccess();
+    else if (result.source === 'domain-failover') recordDomainFailover();
+    recordStreamMetric(result.source, true);
     
     // If we have a working direct source, use it directly instead of proxy
-    if (workingSource && workingSource !== onestreamUrl) {
-        return [workingSource];
+    if (result.url && result.url !== onestreamUrl) {
+        return [result.url];
     }
-    return [0, 1, 2].map(i => makeProxyUrl(target, i));
+    return [0, 1, 2].map(i => makeProxyUrl(onestreamUrl || downloadPageUrl, i));
+}
+
+// Strategy 1: Try onestream sources with ID caching
+async function tryOnestreamSources(onestreamUrl) {
+    // Extract onestream ID from URL
+    const idMatch = onestreamUrl.match(/\/stream\/(?:page|video)\/(\d+)/i);
+    const onestreamId = idMatch ? idMatch[1] : null;
+    
+    // Check cache for working direct URL
+    if (onestreamId && onestreamIdCache.has(onestreamId)) {
+        const cached = onestreamIdCache.get(onestreamId);
+        if (cached.expiresAt > Date.now()) {
+            return { source: 'onestream', url: cached.url };
+        }
+    }
+    
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const sources = await fetchFreshOnestreamSources(onestreamUrl);
+        for (const src of sources.slice(0, 3)) {
+            const probe = await probeMediaUrl(src);
+            if (probe.ok) {
+                const workingUrl = probe.url || src;
+                
+                // Cache the working URL for this onestream ID
+                if (onestreamId) {
+                    onestreamIdCache.set(onestreamId, {
+                        url: workingUrl,
+                        expiresAt: Date.now() + ONESTREAM_ID_CACHE_TTL
+                    });
+                }
+                return { source: 'onestream', url: workingUrl };
+            }
+        }
+    }
+    return null;
+}
+
+// Strategy 2: Direct redirect chain fallback
+async function tryFallbackChain(downloadPageUrl) {
+    const fallbackUrl = await getStreamUrl(downloadPageUrl);
+    if (fallbackUrl) {
+        recordFallbackSuccess();
+        return { source: 'fallback', url: fallbackUrl };
+    }
+    return null;
+}
+
+// Strategy 3: Domain failover (only for Moviesda URLs)
+async function tryDomainFailover(downloadPageUrl, fallbackDomain) {
+    // Only apply domain failover to Moviesda URLs
+    const urlObj = new URL(downloadPageUrl);
+    if (!/moviesda/i.test(urlObj.hostname)) {
+        return null;
+    }
+    
+    try {
+        urlObj.hostname = fallbackDomain;
+        const fallbackUrl = urlObj.href;
+        console.log(`[getStreamUrls] Trying domain failover to ${fallbackDomain}`);
+        
+        const fallbackStreamUrl = await getStreamUrl(fallbackUrl);
+        if (fallbackStreamUrl) {
+            recordDomainFailover();
+            return { source: 'domain-failover', url: fallbackStreamUrl };
+        }
+    } catch (e) {
+        console.log(`[getStreamUrls] Domain failover to ${fallbackDomain} failed:`, e.message);
+    }
+    return null;
 }
 
 async function resolveStreamsFromDownloadPage(downloadPageUrl, textHint = '') {
@@ -1408,16 +1464,19 @@ async function getStreamUrl(downloadPageUrl) {
     return null;
 }
 
-async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
+async function traverseFolders(pageUrl, depth = 0, maxDepth = 4, maxStreams = 8, foundCount = { count: 0 }) {
     if (depth > maxDepth) return [];
+    if (foundCount.count >= maxStreams) return []; // Early termination
 
-    console.log(`[traverseFolders] depth=${depth} url=${pageUrl}`);
+    console.log(`[traverseFolders] depth=${depth} url=${pageUrl} found=${foundCount.count}/${maxStreams}`);
     return cachedRequest(`streams:${pageUrl}`, STREAM_CACHE_TTL, async () => {
         const traversalStartedAt = Date.now();
         if (pageUrl.includes('/download/')) {
             const urls = await getStreamUrls(pageUrl);
             console.log(`[traverseFolders] download page ${pageUrl} -> ${urls.length} urls`);
-            return urls.map((url, i) => ({ url, title: i === 0 ? 'Stream' : `Stream (Source ${i + 1})`, quality: 'HD' }));
+            const results = urls.map((url, i) => ({ url, title: i === 0 ? 'Stream' : `Stream (Source ${i + 1})`, quality: 'HD' }));
+            foundCount.count += results.length;
+            return results;
         }
 
         const downloadLinks = await getDownloadLinks(pageUrl);
@@ -1429,12 +1488,17 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
                     const urls = await getStreamUrls(dl.url);
                     const title = dl.text.replace(/Moviesda\.?Mobi?\s*/gi, '').trim() || 'Stream';
                     const quality = parseQualityFromText(dl.text) || parseQualityFromText(pageUrl) || 'HD';
-                    return urls.map((url, i) => ({ url, title: i === 0 ? title : `${title} (Source ${i + 1})`, quality }));
+                    const results = urls.map((url, i) => ({ url, title: i === 0 ? title : `${title} (Source ${i + 1})`, quality }));
+                    foundCount.count += results.length;
+                    if (foundCount.count >= maxStreams) return results.slice(0, maxStreams - foundCount.count + results.length);
+                    return results;
                 } catch {
                     return [];
                 }
             });
-            return groups.flat().filter(g => g && g.url);
+            const results = groups.flat().filter(g => g && g.url);
+            if (foundCount.count >= maxStreams) return results.slice(0, maxStreams);
+            return results;
         }
 
         // Highest-quality folders first: Stremio shows streams in the order returned.
@@ -1445,14 +1509,17 @@ async function traverseFolders(pageUrl, depth = 0, maxDepth = 4) {
         console.log(`[traverseFolders] folders for ${pageUrl}: ${folders.length} ${folders.map(f => f.text + ' ' + f.url).join(', ')}`);
         timing(`folders ${pageUrl}`, traversalStartedAt);
         const groups = await mapLimit(folders, 8, async (folder) => {
+            if (foundCount.count >= maxStreams) return [];
             try {
-                const folderStreams = await traverseFolders(folder.url, depth + 1, maxDepth);
+                const folderStreams = await traverseFolders(folder.url, depth + 1, maxDepth, maxStreams, foundCount);
                 return folderStreams.map(s => ({ ...s, title: `${folder.text} - ${s.title}` }));
             } catch {
                 return [];
             }
         });
-        return groups.flat();
+        const results = groups.flat();
+        if (foundCount.count >= maxStreams) return results.slice(0, maxStreams);
+        return results;
     });
 }
 
