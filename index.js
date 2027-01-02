@@ -1318,7 +1318,10 @@ const CATALOGS = [
     { type: 'movie', id: 'dubbed-latest', name: 'IsaiDub Movies', extra: [{ name: 'skip' }] },
     { type: 'series', id: 'dubbed-latest-series', name: 'IsaiDub Series', extra: [{ name: 'skip' }] },
     { type: 'movie', id: 'dubbed-search', name: 'IsaiDub Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] },
-    { type: 'series', id: 'dubbed-series-search', name: 'IsaiDub Series Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] }
+    { type: 'series', id: 'dubbed-series-search', name: 'IsaiDub Series Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] },
+    // 5MovieRulz Tamil (magnet/torrent streams via Stremio's built-in WebTorrent)
+    { type: 'movie', id: 'movierulz-latest', name: '5MovieRulz Latest Tamil', extra: [{ name: 'skip' }] },
+    { type: 'movie', id: 'movierulz-search', name: '5MovieRulz Search', extra: [{ name: 'search', isRequired: true }, { name: 'skip' }] }
 ];
 
 function buildManifest(flavor = 'stremio') {
@@ -1334,11 +1337,11 @@ function buildManifest(flavor = 'stremio') {
         catalogs: CATALOGS,
         resources: [
             { name: 'catalog', types: ['movie', 'series'], idPrefixes: [] },
-            { name: 'meta', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:'] },
-            { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:'] }
+            { name: 'meta', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:', '5movierulz:'] },
+            { name: 'stream', types: ['movie', 'series'], idPrefixes: ['tt', 'moviesda:', 'isaidub:', '5movierulz:'] }
         ],
         types: ['movie', 'series'],
-        idPrefixes: ['moviesda:', 'isaidub:'],
+        idPrefixes: ['moviesda:', 'isaidub:', '5movierulz:'],
         ...(isNuvio ? { behaviorHints: { configurable: false, configurationRequired: false } } : {})
     };
 }
@@ -1393,6 +1396,12 @@ const handleCatalog = async (args) => {
             results = [...dubbedMovies].filter(m => m.type === 'movie');
         } else if (id === 'dubbed-latest-series') {
             results = [...dubbedMovies].filter(m => m.type === 'series');
+        } else if (id === 'movierulz-latest') {
+            // 5MovieRulz latest Tamil movies (magnet/torrent streams)
+            results = await buildMovierulzIndex();
+        } else if (id === 'movierulz-search') {
+            // 5MovieRulz search
+            results = await searchMovierulz(query);
         } else {
             // Fallback: all movies reversed (newest additions last in combined index)
             results = [...allMovies].reverse();
@@ -1425,6 +1434,8 @@ const handleMeta = async (args) => {
     let movieUrl;
     if (id.startsWith('isaidub:')) {
         movieUrl = rewriteDubbedUrl(id.replace('isaidub:', ''), dubbedDomain);
+    } else if (id.startsWith('5movierulz:')) {
+        movieUrl = id.replace('5movierulz:', '');
     } else if (/^tt\d+/.test(id)) {
         movieUrl = await findMoviesdaUrl(type, id, domain, config.latestUrl, dubbedDomain);
         if (!movieUrl) return { meta: { id, type, name: id } };
@@ -1512,6 +1523,17 @@ const handleStream = async (args) => {
         } else if (id.startsWith('isaidub:')) {
             // Dubbed content: rewrite saved links if the owner changed dubbedDomain.
             movieUrl = rewriteDubbedUrl(id.replace('isaidub:', ''), dubbedDomain);
+        } else if (id.startsWith('5movierulz:')) {
+            // 5MovieRulz Tamil: fetch post page, extract magnet links, return as torrent streams
+            const postUrl = id.replace('5movierulz:', '');
+            const magnets = await getMovierulzMagnets(postUrl);
+            const streams = magnets.map(infoHash => ({
+                infoHash,
+                title: 'Torrent',
+                quality: 'Torrent',
+                behaviorHints: { bingeGroup: `movierulz-${id}` }
+            }));
+            return { streams };
         } else {
             return { streams: [] };
         }
@@ -1544,7 +1566,114 @@ const handleStream = async (args) => {
     }
 };
 
-module.exports = { getMovieIndex, searchIndex, traverseFolders, rewriteMovieUrl, rewriteDubbedUrl, findMoviesdaUrl, buildManifest, createAddonInterface };
+// ============ 5MOVIERULZ TAMIL (magnet/torrent streams) ============
+const MOVIERULZ_BASE = 'https://www.5movierulz.equipment';
+const MOVIERULZ_TAMIL_CATEGORIES = [
+    '/category/tamil-movies-2026',
+    '/category/tamil-movies-2025',
+    '/category/tamil-movies-2024',
+    '/category/tamil-movies-2023',
+    '/category/tamil-movies-2022',
+    '/category/tamil-movies-2021',
+    '/category/tamil-movies-2020'
+];
+
+async function fetchMovierulzHTML(url, timeout = 10000) {
+    try {
+        const r = await got(url, { timeout: { request: timeout }, headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' } });
+        return r.body;
+    } catch (e) {
+        console.error(`5MovieRulz fetch failed ${url}: ${e.message}`);
+        return '';
+    }
+}
+
+function extractMagnetLinks(html) {
+    const magnets = [];
+    const magnetRegex = /magnet:\?xt=urn:btih:([a-fA-F0-9]{40})/gi;
+    let match;
+    while ((match = magnetRegex.exec(html)) !== null) {
+        const infoHash = match[1].toLowerCase();
+        if (!magnets.includes(infoHash)) magnets.push(infoHash);
+    }
+    return magnets;
+}
+
+function parseTitle(title) {
+    if (!title) return { title: '', year: null };
+    const yearMatch = title.match(/\((?:19|20)\d{2}\)/);
+    const year = yearMatch ? parseInt(yearMatch[1], 10) : null;
+    const clean = title.replace(/\((?:19|20)\d{2}\)/, '').replace(/\[Tamil\]/gi, '').replace(/\(Tamil\)/gi, '').trim();
+    return { title: clean, year };
+}
+
+async function buildMovierulzIndex() {
+    const items = [];
+    for (const cat of MOVIERULZ_TAMIL_CATEGORIES) {
+        const catUrl = MOVIERULZ_BASE + cat + '/';
+        const html = await fetchMovierulzHTML(catUrl);
+        if (!html) continue;
+        const $ = cheerio.load(html);
+        $('.boxed.film a[href$=".html"], .film a[href$=".html"]').each((i, el) => {
+            const $el = $(el);
+            const href = $el.attr('href');
+            const title = $el.attr('title') || $el.text() || '';
+            if (!href || !/\[tamil\]/i.test(title)) return;
+            const fullUrl = href.startsWith('http') ? href : MOVIERULZ_BASE + (href.startsWith('/') ? '' : '/') + href;
+            const { title: cleanTitle, year } = parseTitle(title);
+            if (cleanTitle) {
+                const id = `5movierulz:${fullUrl}`;
+                if (!items.some(x => x.id === id)) {
+                    items.push({ id, type: 'movie', name: cleanTitle, releaseInfo: year ? String(year) : '', url: fullUrl });
+                }
+            }
+        });
+        if (items.length >= 100) break;
+    }
+    return items;
+}
+
+async function searchMovierulz(query) {
+    const items = [];
+    const q = query.toLowerCase();
+    for (const cat of MOVIERULZ_TAMIL_CATEGORIES) {
+        const catUrl = MOVIERULZ_BASE + cat + '/';
+        const html = await fetchMovierulzHTML(catUrl);
+        if (!html) continue;
+        const $ = cheerio.load(html);
+        $('.boxed.film a[href$=".html"], .film a[href$=".html"]').each((i, el) => {
+            const $el = $(el);
+            const href = $el.attr('href');
+            const title = $el.attr('title') || $el.text() || '';
+            if (!href || !/\[tamil\]/i.test(title)) return;
+            const clean = title.toLowerCase();
+            if (!clean.includes(q) && !clean.includes(q.replace(/\s+/g, '-'))) return;
+            const fullUrl = href.startsWith('http') ? href : MOVIERULZ_BASE + (href.startsWith('/') ? '' : '/') + href;
+            const { title: cleanTitle, year } = parseTitle(title);
+            if (cleanTitle) {
+                const id = `5movierulz:${fullUrl}`;
+                if (!items.some(x => x.id === id)) {
+                    items.push({ id, type: 'movie', name: cleanTitle, releaseInfo: year ? String(year) : '', url: fullUrl });
+                }
+            }
+        });
+        if (items.length >= 50) break;
+    }
+    return items;
+}
+
+function magnetToInfoHash(magnet) {
+    const m = /xt=urn:btih:([a-fA-F0-9]{40})/i.exec(magnet);
+    return m ? m[1].toLowerCase() : null;
+}
+
+async function getMovierulzMagnets(postUrl) {
+    const html = await fetchMovierulzHTML(postUrl, 12000);
+    if (!html) return [];
+    return extractMagnetLinks(html);
+}
+
+module.exports = { getMovieIndex, searchIndex, traverseFolders, rewriteMovieUrl, rewriteDubbedUrl, findMoviesdaUrl, buildManifest, createAddonInterface, buildMovierulzIndex, searchMovierulz, getMovierulzMagnets, magnetToInfoHash };
 
 // ============ WEB SERVER / INSTALL PAGE ============
 function landingPage(host, manifestUrl, domain, flavor) {
