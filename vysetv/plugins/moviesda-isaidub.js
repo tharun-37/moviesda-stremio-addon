@@ -105,8 +105,7 @@ async function findFilm(q, cfg) {
 
 // On an IsaiDub download page: /download/page/ID/ -> dubpage.xyz -> onestream player -> <source src>.
 // Returns DIRECT playable URLs (mp4), not wrapper pages.
-// The wrapper at download.isaidub.dad 302-redirects to the actual MP4 on cloudflarestorage.
-// VyseTV's http() follows redirects and returns final URL in response.url
+// The wrapper at download.isaidub.dad has the direct dubshare URL in its 'url' query parameter.
 async function isaidubDirectSources(downloadUrl) {
   var id = /\/download\/page\/(\d+)/i.exec(downloadUrl || '');
   var onestream = '';
@@ -132,21 +131,21 @@ async function isaidubDirectSources(downloadUrl) {
     var raw = player.match(/https?:\/\/[^"'\s<>]+\.(?:mp4|mkv|webm)[^"'\s<>]*/gi) || [];
     for (var j = 0; j < raw.length; j++) sources.push(unescapeHtml ? unescapeHtml(raw[j]) : raw[j]);
   }
-  // Follow wrapper redirects: VyseTV's http() follows redirects, final URL in response.url
+  // Extract direct dubshare URL from wrapper's 'url' query param instead of following redirect
   var finalSources = [];
   for (var k = 0; k < sources.length; k++) {
     var src = sources[k];
-    try {
-      var r = await http(src, { method: 'GET', timeout: 15000 });
-      var finalUrl = r.url || src;
-      if (/\.(?:mp4|mkv|webm)(?:[?&#]|$)/i.test(finalUrl)) {
-        finalSources.push(finalUrl);
-      } else {
-        finalSources.push(src);
+    // Wrapper format: https://download.isaidub.dad/download.php?url=https://s03.dubshare.one/...mp4&stream=1
+    var m = /[?&]url=([^&]+)/i.exec(src);
+    if (m) {
+      var directUrl = decodeURIComponent(m[1]);
+      if (/\.(?:mp4|mkv|webm)(?:[?&#]|$)/i.test(directUrl)) {
+        finalSources.push(directUrl);
+        continue;
       }
-    } catch (e) {
-      finalSources.push(src);
     }
+    // Fallback: if no 'url' param or extraction failed, use original
+    finalSources.push(src);
   }
   return finalSources;
 }
