@@ -1329,7 +1329,7 @@ function buildManifest(flavor = 'stremio') {
     return {
         id: isNuvio ? 'org.moviesda.nuvio.addon' : 'org.stremio.moviesda',
         name: isNuvio ? 'Moviesda + IsaiDub (Nuvio)' : 'Moviesda Tamil Movies',
-        version: isNuvio ? '1.2.1' : '2.4.1',
+        version: isNuvio ? '2.0.0' : '3.0.0',
         description: isNuvio
             ? 'Tamil Moviesda and IsaiDub dubbed movies/series with direct streams. Nuvio/Stremio addon protocol.'
             : 'Direct Moviesda/IsaiDub streams on Cinemeta movies and series. One shared domain for all users.',

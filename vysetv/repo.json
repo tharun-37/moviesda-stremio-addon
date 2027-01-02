@@ -4,15 +4,15 @@
     {
       "id": "moviesda-isaidub",
       "name": "Moviesda + IsaiDub",
-      "version": "1.0.1",
-      "note": "Tamil originals and Tamil dubbed movies. Reads the shared moviesda-config JSON for domain rotation. Direct dubshare MP4 URLs extracted from wrapper.",
+      "version": "2.0.0",
+      "note": "Tamil originals and Tamil dubbed movies. Reads the shared moviesda-config JSON for domain rotation. Direct dubshare MP4 URLs extracted from wrapper. Supports 1tamilmv.ch fallback.",
       "types": ["movie"],
       "url": "plugins/moviesda-isaidub.js"
     },
     {
       "id": "1tamilmv",
       "name": "1TamilMV",
-      "version": "1.0.0",
+      "version": "2.0.0",
       "note": "Tamil, Telugu, Hindi, Malayalam, Kannada, English movies from 1tamilmv.ch. Returns magnet/torrent links for VyseTV's built-in torrent engine.",
       "types": ["movie"],
       "url": "plugins/1tamilmv.js"
@@ -20,7 +20,7 @@
     {
       "id": "movierulz-tamil",
       "name": "5MovieRulz Tamil",
-      "version": "1.0.1",
+      "version": "2.0.0",
       "note": "Tamil-only categories from 5movierulz.equipment; returns direct HLS/MP4 links when the site's player hosts them.",
       "types": ["movie"],
       "url": "plugins/movierulz-tamil.js"
