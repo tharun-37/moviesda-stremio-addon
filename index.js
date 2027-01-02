@@ -13,6 +13,84 @@ const { getGlobalDomain, getGlobalConfig, CONFIG_URL, DEFAULT_DUBBED_DOMAIN } = 
 const DEFAULT_DOMAIN = 'moviesda37.com';
 const CINEMETA_BASE = 'https://v3-cinemeta.strem.io';
 
+// ============ CDN/STREAM CONFIGURATION ============
+// CDN signed URLs expire ~5 minutes after minting
+const CDN_TOKEN_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const STREAM_CACHE_TTL = 1000 * 30; // 30s cache for stream resolution
+
+// Known CDN hosts that serve signed URLs (expire quickly)
+const CDN_HOSTS = [
+    'southbytes.xyz', 'mvbytes.xyz', 'cinebytes.xyz', 
+    'kollybytes.top', 'southbytes.com', 'onestream.today',
+    'kollyview.xyz', 'moviespage.xyz', 'downloadpage.xyz',
+    'play.onestream.today', 'dub.onestream.today',
+    'fastly.mvbytes.xyz', 'fastly.cinebytes.xyz', 
+    'fastly.southbytes.xyz', 'fastly.cinebytes.xyz',
+    'zero1.kollybytes.top', 'kollybytes.top'
+];
+
+// Fallback domain chain for automatic failover
+const DOMAIN_FALLBACK_CHAIN = [
+    'moviesda38.com',
+    'moviesda39.com',
+    'moviesda37.com'
+];
+
+// ============ METRICS/LOGGING ============
+const metrics = {
+    streamRequests: 0,
+    streamSuccess: 0,
+    streamFailures: 0,
+    cdnFailures: 0,
+    domainFailovers: 0,
+    onestreamSuccess: 0,
+    fallbackSuccess: 0,
+    lastFailure: null,
+    lastSuccess: null,
+    bySource: {}
+};
+
+function recordStreamMetric(source = 'unknown', success = true) {
+    metrics.streamRequests++;
+    if (success) {
+        metrics.streamSuccess++;
+        metrics.lastSuccess = Date.now();
+    } else {
+        metrics.streamFailures++;
+        metrics.lastFailure = Date.now();
+    }
+    if (!metrics.bySource[source]) {
+        metrics.bySource[source] = { success: 0, failure: 0 };
+    }
+    metrics.bySource[source][success ? 'success' : 'failure']++;
+}
+
+function recordCdnFailure() {
+    metrics.cdnFailures++;
+}
+
+function recordDomainFailover() {
+    metrics.domainFailovers++;
+}
+
+function recordOnestreamSuccess() {
+    metrics.onestreamSuccess++;
+}
+
+function recordFallbackSuccess() {
+    metrics.fallbackSuccess++;
+}
+
+function getMetrics() {
+    return {
+        ...metrics,
+        successRate: metrics.streamRequests > 0 
+            ? (metrics.streamSuccess / metrics.streamRequests * 100).toFixed(2) + '%'
+            : '0%',
+        uptime: process.uptime()
+    };
+}
+
 // In-memory cache
 const cache = new Map();
 const CACHE_TTL = Number(process.env.CACHE_TTL_MINUTES || 10) * 60 * 1000; // default 10 minutes
@@ -1049,7 +1127,6 @@ async function fetchFreshOnestreamSources(onestreamUrl) {
 // moviesda download page -> download.moviespage.xyz -> movies.downloadpage.xyz
 // -> play.onestream.today -> <video><source src=...> -> direct MP4
 // Keep cached stream URLs well inside the CDN's ~5 minute signed-token lifetime.
-const STREAM_CACHE_TTL = 1000 * 30;
 
 // Follow redirects only until response headers arrive. Range GET avoids the
 // CDN 403 that HEAD receives; destroying the stream avoids downloading the file.
@@ -1122,32 +1199,77 @@ async function probeMediaUrl(url) {
 // source at play time). Checking just one fresh source here keeps /stream fast;
 // the proxy re-mints tokens on every Range request for the entire playback.
 // Falls back to full redirect chain traversal if onestream sources fail.
+// Includes automatic domain failover for CDN resilience.
 async function getStreamUrls(downloadPageUrl) {
     const onestreamUrl = await resolveOnestreamPageUrl(downloadPageUrl);
     const target = onestreamUrl || downloadPageUrl;
     let verified = false;
     let workingSource = null;
+    let source = 'onestream';
     
+    // 1. Try onestream sources first (fastest path)
     if (onestreamUrl) {
         for (let attempt = 0; attempt < 2 && !verified; attempt++) {
             const sources = await fetchFreshOnestreamSources(onestreamUrl);
-            for (const src of sources.slice(0, 2)) {
+            for (const src of sources.slice(0, 3)) {
                 const probe = await probeMediaUrl(src);
-                if (probe.ok) { verified = true; workingSource = src; break; }
+                if (probe.ok) { 
+                    verified = true; 
+                    workingSource = probe.url || src; 
+                    source = 'onestream';
+                    recordOnestreamSuccess();
+                    break; 
+                }
             }
         }
     }
     
-    // Fallback: try the full redirect chain traversal if onestream sources failed
+    // 2. Try direct redirect chain fallback
     if (!verified) {
         const fallbackUrl = await getStreamUrl(downloadPageUrl);
         if (fallbackUrl) {
             verified = true;
             workingSource = fallbackUrl;
+            source = 'fallback';
+            recordFallbackSuccess();
         }
     }
     
-    if (!verified) return [];
+    // 3. Try domain failover chain if still no streams
+    if (!verified) {
+        const originalDomain = extractDomain(downloadPageUrl);
+        for (const fallbackDomain of DOMAIN_FALLBACK_CHAIN) {
+            if (fallbackDomain === originalDomain) continue;
+            
+            // Rewrite URL with fallback domain
+            try {
+                const url = new URL(downloadPageUrl);
+                url.hostname = fallbackDomain;
+                const fallbackUrl = url.href;
+                console.log(`[getStreamUrls] Trying domain failover to ${fallbackDomain}`);
+                
+                const fallbackStreamUrl = await getStreamUrl(fallbackUrl);
+                if (fallbackStreamUrl) {
+                    verified = true;
+                    workingSource = fallbackStreamUrl;
+                    source = 'domain-failover';
+                    recordDomainFailover();
+                    break;
+                }
+            } catch (e) {
+                console.log(`[getStreamUrls] Domain failover to ${fallbackDomain} failed:`, e.message);
+            }
+        }
+    }
+    
+    if (!verified) {
+        recordStreamMetric('all', false);
+        return [];
+    }
+    
+    // Record success metrics
+    recordStreamMetric(source, true);
+    
     // If we have a working direct source, use it directly instead of proxy
     if (workingSource && workingSource !== onestreamUrl) {
         return [workingSource];
@@ -1818,17 +1940,81 @@ if (require.main === module) {
     // Old custom-domain links now lead everyone back to the one shared page.
     app.get('/configure', (req, res) => res.redirect('/'));
 
+    // Enhanced health endpoint with stream validation and metrics
     app.get('/health', async (req, res) => {
+        const config = await getGlobalConfig();
+        const domain = config.domain;
+        const dubbedDomain = config.dubbedDomain;
+        
+        // Optional: validate a test stream (can be disabled with ?fast=1)
+        let streamValidation = { tested: false, ok: null, latency: null, error: null };
+        if (req.query.fast !== '1') {
+            const testStart = Date.now();
+            try {
+                // Test a known good stream from catalog
+                const testId = 'isaidub:https://isaidubmovies.com/movie/mission-cross-2-2026-tamil-dubbed-movie/';
+                const encodedId = encodeURIComponent(testId);
+                const testUrl = `${req.protocol}://${req.get('host')}/stream/movie/${encodedId}.json`;
+                const testRes = await fetch(testUrl, { timeout: 5000 });
+                const testData = await testRes.json();
+                streamValidation = {
+                    tested: true,
+                    ok: testData.streams && testData.streams.length > 0,
+                    latency: Date.now() - testStart,
+                    error: testData.streams && testData.streams.length > 0 ? null : 'No streams returned'
+                };
+            } catch (e) {
+                streamValidation = {
+                    tested: true,
+                    ok: false,
+                    latency: Date.now() - testStart,
+                    error: e.message
+                };
+            }
+        }
+
         res.json({
             ok: true,
             flavor,
             version: buildManifest(flavor).version,
-            domain: await getGlobalDomain(),
-            dubbedDomain: (await getGlobalConfig()).dubbedDomain,
+            domain,
+            dubbedDomain,
             configUrl: CONFIG_URL,
             nuvioManifest: '/nuvio/manifest.json',
-            stremioManifest: '/stremio/manifest.json'
+            stremioManifest: '/stremio/manifest.json',
+            streamValidation,
+            metrics: getMetrics(),
+            cdnHosts: CDN_HOSTS,
+            domainFallbackChain: DOMAIN_FALLBACK_CHAIN
         });
+    });
+
+    // Metrics endpoint for monitoring
+    app.get('/metrics', async (req, res) => {
+        res.json({
+            ...getMetrics(),
+            timestamp: Date.now(),
+            config: {
+                cdnTokenTtlMs: CDN_TOKEN_TTL_MS,
+                streamCacheTtl: STREAM_CACHE_TTL,
+                cdnHosts: CDN_HOSTS,
+                domainFallbackChain: DOMAIN_FALLBACK_CHAIN
+            }
+        });
+    });
+
+    // Debug endpoint for stream debugging
+    app.get('/debug/stream', async (req, res) => {
+        const { url } = req.query;
+        if (!url) {
+            return res.status(400).json({ error: 'url parameter required' });
+        }
+        try {
+            const probe = await probeMediaUrl(url);
+            res.json({ url, ...probe });
+        } catch (e) {
+            res.status(500).json({ error: e.message });
+        }
     });
 
     scheduleAutoRefresh();
